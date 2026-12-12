@@ -222,7 +222,19 @@ pub struct InventorySlot {
     #[serde(default = "default_one")]
     pub count: u64,
     #[serde(default)]
+    pub charges: Option<u64>,
+    #[serde(default)]
     pub binding: Option<String>,
+    #[serde(default)]
+    pub bound_to: Option<String>,
+    #[serde(default)]
+    pub upgrades: Vec<u64>,
+    #[serde(default)]
+    pub infusions: Vec<u64>,
+    #[serde(default)]
+    pub skin: Option<u64>,
+    #[serde(default)]
+    pub stats: Option<serde_json::Value>,
 }
 
 fn default_one() -> u64 {
@@ -235,6 +247,12 @@ pub struct CharacterBag {
     pub size: u32,
     #[serde(default)]
     pub inventory: Vec<Option<InventorySlot>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterInventoryResponse {
+    #[serde(default)]
+    pub bags: Vec<Option<CharacterBag>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -932,8 +950,7 @@ impl Gw2Client {
         character_name: &str,
     ) -> Result<serde_json::Value> {
         self.ensure_permission(api_key, "characters").await?;
-        let encoded: String =
-            url::form_urlencoded::byte_serialize(character_name.as_bytes()).collect();
+        let encoded = encode_path_segment(character_name);
         let ch: CharacterFull = self
             .get_json(&format!("/characters/{encoded}"), Some(api_key))
             .await?;
@@ -994,6 +1011,80 @@ impl Gw2Client {
             "crafting": ch.crafting,
             "equipment": equipment,
         }))
+    }
+
+    /// Inspect every bag and item carried by a specific GW2 character, enriched with item
+    /// metadata, material storage deposit status, vendor values, and optional live Trading Post prices.
+    pub async fn get_character_inventory(
+        &self,
+        api_key: &str,
+        character_name: &str,
+        include_tp_prices: bool,
+        item_type_filter: Option<&str>,
+        rarity_filter: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.ensure_permission(api_key, "characters").await?;
+        self.ensure_permission(api_key, "inventories").await?;
+
+        let encoded = encode_path_segment(character_name);
+        let inv_path = format!("/characters/{encoded}/inventory");
+        let (inv_res, mats_res) = tokio::join!(
+            self.get_json::<CharacterInventoryResponse>(&inv_path, Some(api_key)),
+            self.get_json::<Vec<MaterialEntry>>("/account/materials", Some(api_key)),
+        );
+        let inventory = inv_res?;
+
+        let material_storage: Option<HashMap<u64, u64>> = mats_res.ok().map(|entries| {
+            entries
+                .into_iter()
+                .map(|m| (m.id, m.count))
+                .collect::<HashMap<_, _>>()
+        });
+
+        let mut all_ids: Vec<u64> = Vec::new();
+        for bag in inventory.bags.iter().flatten() {
+            all_ids.push(bag.id);
+            for slot in bag.inventory.iter().flatten() {
+                all_ids.push(slot.id);
+                all_ids.extend(&slot.upgrades);
+                all_ids.extend(&slot.infusions);
+            }
+        }
+        let items_map = self.get_items_by_ids(&all_ids).await?;
+
+        let price_map = if include_tp_prices {
+            let mut tradable_ids: Vec<u64> = Vec::new();
+            for bag in inventory.bags.iter().flatten() {
+                for slot in bag.inventory.iter().flatten() {
+                    if is_potentially_tradable(slot, items_map.get(&slot.id)) {
+                        tradable_ids.push(slot.id);
+                    }
+                }
+            }
+            match self.get_tp_prices_map(&tradable_ids).await {
+                Ok(map) => map,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to fetch Trading Post prices for character inventory; continuing without TP prices"
+                    );
+                    HashMap::new()
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+
+        Ok(build_character_inventory_report(
+            character_name,
+            &inventory.bags,
+            &items_map,
+            &price_map,
+            material_storage.as_ref(),
+            include_tp_prices,
+            item_type_filter,
+            rarity_filter,
+        ))
     }
 
     pub async fn get_wizards_vault(&self, api_key: &str) -> Result<serde_json::Value> {
@@ -1072,9 +1163,9 @@ impl Gw2Client {
         }))
     }
 
-    pub async fn get_tp_prices(&self, ids: &[u64]) -> Result<Vec<serde_json::Value>> {
+    async fn get_tp_prices_map(&self, ids: &[u64]) -> Result<HashMap<u64, TpPrice>> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(HashMap::new());
         }
 
         let unique: Vec<u64> = ids
@@ -1084,7 +1175,6 @@ impl Gw2Client {
             .into_iter()
             .collect();
 
-        let items_map = self.get_items_by_ids(&unique).await?;
         let mut price_map: HashMap<u64, TpPrice> = HashMap::new();
         let mut missing = Vec::new();
 
@@ -1123,6 +1213,26 @@ impl Gw2Client {
                 Err(e) => return Err(e),
             }
         }
+
+        Ok(price_map)
+    }
+
+    pub async fn get_tp_prices(&self, ids: &[u64]) -> Result<Vec<serde_json::Value>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let unique: Vec<u64> = ids
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let (items_map, price_map) = tokio::try_join!(
+            self.get_items_by_ids(&unique),
+            self.get_tp_prices_map(&unique),
+        )?;
 
         let mut out = Vec::new();
         for id in unique {
@@ -1433,6 +1543,334 @@ fn format_achievement_status(
     })
 }
 
+fn encode_path_segment(segment: &str) -> String {
+    let mut url = url::Url::parse("https://example.invalid").expect("static valid url");
+    url.path_segments_mut()
+        .expect("hierarchical url")
+        .push(segment);
+    url.path().trim_start_matches('/').to_string()
+}
+
+fn is_potentially_tradable(slot: &InventorySlot, item: Option<&ItemInfo>) -> bool {
+    if slot.binding.is_some() {
+        return false;
+    }
+    if let Some(info) = item {
+        if info.item_type.eq_ignore_ascii_case("Junk") {
+            return false;
+        }
+        if info
+            .flags
+            .iter()
+            .any(|f| f == "AccountBound" || f == "SoulbindOnAcquire")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn clean_gw2_description(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find('<') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(end) = after.find('>') {
+            let tag = &after[1..end];
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower == "br" || lower == "br/" || lower == "br /" {
+                out.push(' ');
+                rest = &after[end + 1..];
+                continue;
+            }
+            if lower.starts_with("c=") || lower == "/c" {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = &rest[idx + 1..];
+    }
+    out.push_str(rest);
+
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 240;
+    if collapsed.chars().count() > MAX_CHARS {
+        let truncated: String = collapsed.chars().take(MAX_CHARS - 3).collect();
+        format!("{}...", truncated.trim_end())
+    } else {
+        collapsed
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_character_inventory_report(
+    character_name: &str,
+    bags: &[Option<CharacterBag>],
+    items_map: &HashMap<u64, ItemInfo>,
+    price_map: &HashMap<u64, TpPrice>,
+    material_storage: Option<&HashMap<u64, u64>>,
+    include_tp_prices: bool,
+    item_type_filter: Option<&str>,
+    rarity_filter: Option<&str>,
+) -> serde_json::Value {
+    let type_needle = item_type_filter
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let rarity_needle = rarity_filter
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut total_slots: u64 = 0;
+    let mut used_slots: u64 = 0;
+    let mut matched_slots: u64 = 0;
+    let mut depositable_material_slots: u64 = 0;
+    let mut junk_slots: u64 = 0;
+    let mut total_vendor_value_copper: u64 = 0;
+    let mut total_tp_sell_value_copper: u64 = 0;
+    let mut total_tp_buy_value_copper: u64 = 0;
+    let mut bag_count: u64 = 0;
+
+    let mut bags_out: Vec<serde_json::Value> = Vec::new();
+
+    for (idx, bag_opt) in bags.iter().enumerate() {
+        let Some(bag) = bag_opt else {
+            continue;
+        };
+        bag_count += 1;
+
+        let bag_size = u64::from(bag.size);
+        let bag_used = bag.inventory.iter().filter(|s| s.is_some()).count() as u64;
+        let bag_free = bag_size.saturating_sub(bag_used);
+        total_slots += bag_size;
+        used_slots += bag_used;
+
+        let bag_info = items_map.get(&bag.id);
+        let bag_name = bag_info
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| format!("Bag #{}", bag.id));
+
+        let mut items_out: Vec<serde_json::Value> = Vec::new();
+
+        for (slot_idx, slot_opt) in bag.inventory.iter().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let info = items_map.get(&slot.id);
+            let name = info
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| format!("Unknown Item #{}", slot.id));
+            let item_type = info.map(|i| i.item_type.as_str()).unwrap_or("");
+            let rarity = info.map(|i| i.rarity.as_str()).unwrap_or("");
+
+            if let Some(ref tn) = type_needle {
+                if !item_type.to_lowercase().contains(tn) {
+                    continue;
+                }
+            }
+            if let Some(ref rn) = rarity_needle {
+                if !rarity.to_lowercase().contains(rn) {
+                    continue;
+                }
+            }
+
+            matched_slots += 1;
+            if item_type.eq_ignore_ascii_case("Junk") {
+                junk_slots += 1;
+            }
+
+            let mut entry = serde_json::Map::new();
+            entry.insert("slot".into(), serde_json::json!(slot_idx + 1));
+            entry.insert("item_id".into(), serde_json::json!(slot.id));
+            entry.insert("name".into(), serde_json::json!(name));
+            entry.insert("count".into(), serde_json::json!(slot.count));
+            if let Some(charges) = slot.charges {
+                entry.insert("charges".into(), serde_json::json!(charges));
+            }
+            entry.insert("rarity".into(), serde_json::json!(rarity));
+            entry.insert("item_type".into(), serde_json::json!(item_type));
+
+            if let Some(sub_type) = info
+                .and_then(|i| i.details.as_ref())
+                .and_then(|d| d.get("type"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                entry.insert("sub_type".into(), serde_json::json!(sub_type));
+            }
+
+            if let Some(level) = info.map(|i| i.level).filter(|&l| l > 0) {
+                entry.insert("level".into(), serde_json::json!(level));
+            }
+
+            if let Some(desc) = info
+                .and_then(|i| i.description.as_deref())
+                .map(clean_gw2_description)
+                .filter(|s| !s.is_empty())
+            {
+                entry.insert("description".into(), serde_json::json!(desc));
+            }
+
+            if let Some(ref binding) = slot.binding {
+                entry.insert("binding".into(), serde_json::json!(binding));
+            }
+            if let Some(ref bound_to) = slot.bound_to {
+                entry.insert("bound_to".into(), serde_json::json!(bound_to));
+            }
+
+            if let Some(info) = info {
+                if !info.flags.is_empty() {
+                    entry.insert("flags".into(), serde_json::json!(info.flags));
+                }
+
+                let no_sell = info.flags.iter().any(|f| f == "NoSell");
+                if info.vendor_value > 0 && !no_sell {
+                    let vendor_total = info.vendor_value.saturating_mul(slot.count);
+                    total_vendor_value_copper =
+                        total_vendor_value_copper.saturating_add(vendor_total);
+                    entry.insert(
+                        "vendor_value_unit_copper".into(),
+                        serde_json::json!(info.vendor_value),
+                    );
+                    entry.insert(
+                        "vendor_value_total".into(),
+                        serde_json::json!(format_coins(vendor_total as i64)),
+                    );
+                }
+            }
+
+            if let Some(mat_map) = material_storage {
+                if let Some(&stored_count) = mat_map.get(&slot.id) {
+                    depositable_material_slots += 1;
+                    entry.insert("depositable_material".into(), serde_json::json!(true));
+                    entry.insert(
+                        "material_storage_count".into(),
+                        serde_json::json!(stored_count),
+                    );
+                }
+            }
+
+            if include_tp_prices && is_potentially_tradable(slot, info) {
+                if let Some(price) = price_map.get(&slot.id) {
+                    let buy_total = price.buys.unit_price.saturating_mul(slot.count);
+                    let sell_total = price.sells.unit_price.saturating_mul(slot.count);
+                    total_tp_buy_value_copper =
+                        total_tp_buy_value_copper.saturating_add(buy_total);
+                    total_tp_sell_value_copper =
+                        total_tp_sell_value_copper.saturating_add(sell_total);
+                    entry.insert(
+                        "tp_buy_unit".into(),
+                        serde_json::json!(format_coins(price.buys.unit_price as i64)),
+                    );
+                    entry.insert(
+                        "tp_sell_unit".into(),
+                        serde_json::json!(format_coins(price.sells.unit_price as i64)),
+                    );
+                    entry.insert(
+                        "tp_sell_total".into(),
+                        serde_json::json!(format_coins(sell_total as i64)),
+                    );
+                }
+            }
+
+            if !slot.upgrades.is_empty() {
+                let upgrades: Vec<String> = slot
+                    .upgrades
+                    .iter()
+                    .map(|id| {
+                        items_map
+                            .get(id)
+                            .map(|i| i.name.clone())
+                            .unwrap_or_else(|| format!("#{id}"))
+                    })
+                    .collect();
+                entry.insert("upgrades".into(), serde_json::json!(upgrades));
+            }
+            if !slot.infusions.is_empty() {
+                let infusions: Vec<String> = slot
+                    .infusions
+                    .iter()
+                    .map(|id| {
+                        items_map
+                            .get(id)
+                            .map(|i| i.name.clone())
+                            .unwrap_or_else(|| format!("#{id}"))
+                    })
+                    .collect();
+                entry.insert("infusions".into(), serde_json::json!(infusions));
+            }
+
+            items_out.push(serde_json::Value::Object(entry));
+        }
+
+        let mut bag_obj = serde_json::Map::new();
+        bag_obj.insert("bag_index".into(), serde_json::json!(idx + 1));
+        bag_obj.insert("bag_item_id".into(), serde_json::json!(bag.id));
+        bag_obj.insert("bag_name".into(), serde_json::json!(bag_name));
+        if let Some(desc) = bag_info
+            .and_then(|i| i.description.as_deref())
+            .map(clean_gw2_description)
+            .filter(|s| !s.is_empty())
+        {
+            bag_obj.insert("bag_description".into(), serde_json::json!(desc));
+        }
+        bag_obj.insert("size".into(), serde_json::json!(bag.size));
+        bag_obj.insert("used_slots".into(), serde_json::json!(bag_used));
+        bag_obj.insert("free_slots".into(), serde_json::json!(bag_free));
+        bag_obj.insert("items".into(), serde_json::Value::Array(items_out));
+
+        bags_out.push(serde_json::Value::Object(bag_obj));
+    }
+
+    let mut summary = serde_json::Map::new();
+    summary.insert("bag_count".into(), serde_json::json!(bag_count));
+    summary.insert("total_slots".into(), serde_json::json!(total_slots));
+    summary.insert("used_slots".into(), serde_json::json!(used_slots));
+    summary.insert(
+        "free_slots".into(),
+        serde_json::json!(total_slots.saturating_sub(used_slots)),
+    );
+    summary.insert("matched_slots".into(), serde_json::json!(matched_slots));
+    summary.insert(
+        "depositable_material_slots".into(),
+        serde_json::json!(depositable_material_slots),
+    );
+    summary.insert("junk_slots".into(), serde_json::json!(junk_slots));
+    summary.insert(
+        "total_vendor_value_copper".into(),
+        serde_json::json!(total_vendor_value_copper),
+    );
+    summary.insert(
+        "total_vendor_value".into(),
+        serde_json::json!(format_coins(total_vendor_value_copper as i64)),
+    );
+    if include_tp_prices {
+        summary.insert(
+            "total_tp_buy_value_copper".into(),
+            serde_json::json!(total_tp_buy_value_copper),
+        );
+        summary.insert(
+            "total_tp_buy_value".into(),
+            serde_json::json!(format_coins(total_tp_buy_value_copper as i64)),
+        );
+        summary.insert(
+            "total_tp_sell_value_copper".into(),
+            serde_json::json!(total_tp_sell_value_copper),
+        );
+        summary.insert(
+            "total_tp_sell_value".into(),
+            serde_json::json!(format_coins(total_tp_sell_value_copper as i64)),
+        );
+    }
+
+    serde_json::json!({
+        "character_name": character_name,
+        "summary": serde_json::Value::Object(summary),
+        "bags": bags_out,
+    })
+}
+
 fn is_shutdown_requested(shutdown: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     shutdown.as_ref().map(|rx| *rx.borrow()).unwrap_or(false)
 }
@@ -1455,7 +1893,6 @@ async fn sleep_or_shutdown(
         res = rx.changed() => res.is_err() || *rx.borrow(),
     }
 }
-
 fn short_key_fingerprint(key: &str) -> String {
     // Non-reversible short identifier for local TTL cache keying (avoids storing raw key in cache_key)
     use std::hash::{Hash, Hasher};
@@ -1469,19 +1906,229 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn mock_item(id: u64, name: &str) -> ItemInfo {
+    fn sample_item(
+        id: u64,
+        name: &str,
+        item_type: &str,
+        rarity: &str,
+        vendor_value: u64,
+        flags: &[&str],
+    ) -> ItemInfo {
         ItemInfo {
             id,
             name: name.to_string(),
             description: None,
-            item_type: "CraftingMaterial".to_string(),
-            rarity: "Exotic".to_string(),
+            item_type: item_type.to_string(),
+            rarity: rarity.to_string(),
             level: 0,
-            vendor_value: 10,
+            vendor_value,
             chat_link: None,
-            flags: vec![],
+            flags: flags.iter().map(|s| s.to_string()).collect(),
             details: None,
         }
+    }
+
+    fn mock_item(id: u64, name: &str) -> ItemInfo {
+        sample_item(id, name, "CraftingMaterial", "Exotic", 10, &[])
+    }
+
+    #[test]
+    fn test_encode_path_segment_uses_percent20_for_spaces() {
+        assert_eq!(encode_path_segment("Gunnar Ironbrew"), "Gunnar%20Ironbrew");
+        assert_eq!(encode_path_segment("Élodie"), "%C3%89lodie");
+    }
+
+    #[test]
+    fn test_clean_gw2_description_strips_markup_and_truncates() {
+        let cleaned = clean_gw2_description(
+            "<c=@flavor>This item only has value<br>as part of a collection.</c>",
+        );
+        assert_eq!(
+            cleaned,
+            "This item only has value as part of a collection."
+        );
+
+        let long = "a".repeat(300);
+        let truncated = clean_gw2_description(&long);
+        assert_eq!(truncated.len(), 240);
+        assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn test_build_character_inventory_report_triage_and_filtering() {
+        let mut items_map = HashMap::new();
+        let mut bag_item = sample_item(8932, "20 Slot Invisible Bag", "Bag", "Exotic", 0, &[]);
+        bag_item.description = Some("Items in this box will not appear in a sell-to-vendor list.".into());
+        items_map.insert(8932, bag_item);
+
+        let ecto = sample_item(19721, "Glob of Ectoplasm", "CraftingMaterial", "Exotic", 10, &[]);
+        items_map.insert(19721, ecto);
+
+        let junk = sample_item(24341, "Globs of Globby Goo", "Junk", "Junk", 150, &[]);
+        items_map.insert(24341, junk);
+
+        let mut bound_trophy = sample_item(
+            99999,
+            "Old Collection Trophy",
+            "Trophy",
+            "Rare",
+            500,
+            &["AccountBound", "NoSell"],
+        );
+        bound_trophy.description =
+            Some("<c=@flavor>This item only has value as part of a collection.</c>".into());
+        items_map.insert(99999, bound_trophy);
+
+        let mut salvage_kit = sample_item(23040, "Basic Salvage Kit", "Tool", "Fine", 2, &["NoSell"]);
+        salvage_kit.details = Some(serde_json::json!({ "type": "Salvage" }));
+        items_map.insert(23040, salvage_kit);
+
+        let mut price_map = HashMap::new();
+        price_map.insert(
+            19721,
+            TpPrice {
+                id: 19721,
+                whitelisted: false,
+                buys: PriceSide {
+                    quantity: 500,
+                    unit_price: 2500,
+                },
+                sells: PriceSide {
+                    quantity: 300,
+                    unit_price: 2700,
+                },
+            },
+        );
+        // Even if a TP price existed for a bound item, it must not be applied to bound slots.
+        price_map.insert(
+            99999,
+            TpPrice {
+                id: 99999,
+                whitelisted: false,
+                buys: PriceSide {
+                    quantity: 1,
+                    unit_price: 99999,
+                },
+                sells: PriceSide {
+                    quantity: 1,
+                    unit_price: 99999,
+                },
+            },
+        );
+
+        let mut material_storage = HashMap::new();
+        material_storage.insert(19721, 250);
+
+        let bags = vec![
+            Some(CharacterBag {
+                id: 8932,
+                size: 20,
+                inventory: vec![
+                    Some(InventorySlot {
+                        id: 19721,
+                        count: 10,
+                        charges: None,
+                        binding: None,
+                        bound_to: None,
+                        upgrades: vec![],
+                        infusions: vec![],
+                        skin: None,
+                        stats: None,
+                    }),
+                    None,
+                    Some(InventorySlot {
+                        id: 24341,
+                        count: 3,
+                        charges: None,
+                        binding: None,
+                        bound_to: None,
+                        upgrades: vec![],
+                        infusions: vec![],
+                        skin: None,
+                        stats: None,
+                    }),
+                    Some(InventorySlot {
+                        id: 99999,
+                        count: 1,
+                        charges: None,
+                        binding: Some("Account".into()),
+                        bound_to: None,
+                        upgrades: vec![],
+                        infusions: vec![],
+                        skin: None,
+                        stats: None,
+                    }),
+                    Some(InventorySlot {
+                        id: 23040,
+                        count: 1,
+                        charges: Some(17),
+                        binding: None,
+                        bound_to: None,
+                        upgrades: vec![],
+                        infusions: vec![],
+                        skin: None,
+                        stats: None,
+                    }),
+                ],
+            }),
+            None,
+        ];
+
+        let report = build_character_inventory_report(
+            "Gunnar Ironbrew",
+            &bags,
+            &items_map,
+            &price_map,
+            Some(&material_storage),
+            true,
+            None,
+            None,
+        );
+
+        assert_eq!(report["character_name"], "Gunnar Ironbrew");
+        assert_eq!(report["summary"]["bag_count"], 1);
+        assert_eq!(report["summary"]["total_slots"], 20);
+        assert_eq!(report["summary"]["used_slots"], 4);
+        assert_eq!(report["summary"]["free_slots"], 16);
+        assert_eq!(report["summary"]["matched_slots"], 4);
+        assert_eq!(report["summary"]["depositable_material_slots"], 1);
+        assert_eq!(report["summary"]["junk_slots"], 1);
+        // Vendor total: ecto (10 * 10 = 100) + junk (3 * 150 = 450) = 550 (NoSell items excluded)
+        assert_eq!(report["summary"]["total_vendor_value_copper"], 550);
+        // TP total: only unbound ecto (10 * 2700 = 27000 sell, 10 * 2500 = 25000 buy)
+        assert_eq!(report["summary"]["total_tp_sell_value_copper"], 27000);
+        assert_eq!(report["summary"]["total_tp_buy_value_copper"], 25000);
+
+        let bag_items = report["bags"][0]["items"].as_array().unwrap();
+        assert_eq!(bag_items.len(), 4);
+        assert_eq!(bag_items[0]["depositable_material"], true);
+        assert_eq!(bag_items[0]["material_storage_count"], 250);
+        assert_eq!(bag_items[0]["tp_sell_total"], "2g 70s 00c");
+        assert!(bag_items[2].get("tp_sell_unit").is_none());
+        assert!(bag_items[2].get("vendor_value_total").is_none());
+        assert_eq!(
+            bag_items[2]["description"],
+            "This item only has value as part of a collection."
+        );
+        assert_eq!(bag_items[3]["charges"], 17);
+        assert_eq!(bag_items[3]["sub_type"], "Salvage");
+
+        // Verify item_type filtering preserves overall slot summary while filtering items
+        let filtered = build_character_inventory_report(
+            "Gunnar Ironbrew",
+            &bags,
+            &items_map,
+            &price_map,
+            Some(&material_storage),
+            true,
+            Some("junk"),
+            None,
+        );
+        assert_eq!(filtered["summary"]["total_slots"], 20);
+        assert_eq!(filtered["summary"]["used_slots"], 4);
+        assert_eq!(filtered["summary"]["matched_slots"], 1);
+        assert_eq!(filtered["bags"][0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["bags"][0]["items"][0]["name"], "Globs of Globby Goo");
     }
 
     fn mock_items_for_path(path: &str) -> Vec<ItemInfo> {
