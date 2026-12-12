@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::error::Result;
@@ -198,17 +199,56 @@ impl CacheStore {
         Ok(())
     }
 
+    pub async fn get_cached_item_ids(&self) -> Result<HashSet<u64>> {
+        let rows = sqlx::query("SELECT id FROM item_cache")
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut ids = HashSet::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            if id >= 0 {
+                ids.insert(id as u64);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub async fn count_items(&self) -> Result<u64> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM item_cache")
+            .fetch_one(&self.pool)
+            .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt.max(0) as u64)
+    }
+
     pub async fn search_items_by_name(&self, query: &str, limit: usize) -> Result<Vec<ItemInfo>> {
-        let pattern = format!("%{}%", query.to_lowercase());
+        let trimmed = query.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = escape_like(&trimmed);
+        let contains_pattern = format!("%{escaped}%");
+        let prefix_pattern = format!("{escaped}%");
+
         let rows = sqlx::query(
             r#"
             SELECT json FROM item_cache
-            WHERE LOWER(name) LIKE ?
-            ORDER BY LENGTH(name) ASC
+            WHERE LOWER(name) LIKE ? ESCAPE '\'
+            ORDER BY
+                CASE
+                    WHEN LOWER(name) = ? THEN 0
+                    WHEN LOWER(name) LIKE ? ESCAPE '\' THEN 1
+                    ELSE 2
+                END,
+                LENGTH(name) ASC,
+                id ASC
             LIMIT ?
             "#,
         )
-        .bind(pattern)
+        .bind(&contains_pattern)
+        .bind(&trimmed)
+        .bind(&prefix_pattern)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -222,6 +262,20 @@ impl CacheStore {
         }
         Ok(items)
     }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -254,5 +308,45 @@ mod tests {
         let found = cache.search_items_by_name("ecto", 5).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, 19721);
+
+        let cached_ids = cache.get_cached_item_ids().await.unwrap();
+        assert!(cached_ids.contains(&19721));
+        assert_eq!(cache.count_items().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_search_items_ranking_and_like_escape() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let mk = |id: u64, name: &str| ItemInfo {
+            id,
+            name: name.into(),
+            description: None,
+            item_type: "CraftingMaterial".into(),
+            rarity: "Fine".into(),
+            level: 0,
+            vendor_value: 0,
+            chat_link: None,
+            flags: vec![],
+            details: None,
+        };
+
+        cache
+            .put_items(&[
+                mk(1, "Super Mystic Coin Box"),
+                mk(2, "Mystic Coin Pouch"),
+                mk(3, "Mystic Coin"),
+                mk(4, "100% Pure Essence"),
+                mk(5, "1000 Pure Essence"),
+            ])
+            .await
+            .unwrap();
+
+        let ranked = cache.search_items_by_name("mystic coin", 10).await.unwrap();
+        let ids: Vec<u64> = ranked.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+
+        let literal_pct = cache.search_items_by_name("100%", 10).await.unwrap();
+        let pct_ids: Vec<u64> = literal_pct.iter().map(|i| i.id).collect();
+        assert_eq!(pct_ids, vec![4]);
     }
 }
