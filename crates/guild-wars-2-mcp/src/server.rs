@@ -1,4 +1,4 @@
-use gw2_core::{CoreError, Gw2Client, WikiClient};
+use gw2_core::{CoreError, Gw2Client};
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -14,7 +14,6 @@ pub const GW2_API_KEY_HEADER: &str = "x-gw2-api-key";
 #[derive(Clone)]
 pub struct Gw2McpServer {
     gw2: Gw2Client,
-    wiki: WikiClient,
     default_api_key: Option<String>,
     tool_router: ToolRouter<Self>,
 }
@@ -102,46 +101,16 @@ pub struct TpPricesArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CraftingRecipesArgs {
-    /// Numeric GW2 item ID OR item name of the crafted output item.
+    /// Numeric GW2 item ID OR cached item name of the crafted output item.
     pub item: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct WikiSearchArgs {
-    /// Search terms for the Guild Wars 2 Wiki (e.g. "Skyscale collection", "Dragonfall meta").
-    pub query: String,
-    /// Maximum number of results (1-15, default 6).
-    #[serde(default = "default_limit_6")]
-    pub limit: usize,
-}
-
-fn default_limit_6() -> usize {
-    6
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct WikiPageArgs {
-    /// Exact or approximate GW2 Wiki page title (redirects are followed automatically).
-    pub title: String,
-    /// Optional section heading to extract (e.g. "Acquisition", "Walkthrough", "Notes").
-    #[serde(default)]
-    pub section: Option<String>,
-    /// Maximum character length of returned text (500-20000, default 8000).
-    #[serde(default = "default_max_chars")]
-    pub max_chars: usize,
-}
-
-fn default_max_chars() -> usize {
-    8000
 }
 
 // === Helpers ===
 
 impl Gw2McpServer {
-    pub fn new(gw2: Gw2Client, wiki: WikiClient, default_api_key: Option<String>) -> Self {
+    pub fn new(gw2: Gw2Client, default_api_key: Option<String>) -> Self {
         Self {
             gw2,
-            wiki,
             default_api_key,
             tool_router: Self::tool_router(),
         }
@@ -365,32 +334,36 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Look up Guild Wars 2 item definitions by name or numeric item ID (rarity, level, type, description, chat link, stats).")]
+    #[tool(description = "Look up Guild Wars 2 item definitions by numeric item ID (live /v2/items) or name substring (from local SQLite item_cache). Returns rarity, level, type, description, chat link, and stats.")]
     async fn lookup_item(
         &self,
         Parameters(args): Parameters<LookupItemArgs>,
     ) -> Result<CallToolResult, McpError> {
-        match self
-            .gw2
-            .lookup_items(&self.wiki, &args.query, args.limit)
-            .await
-        {
-            Ok(items) => Self::ok_json(serde_json::json!({
-                "query": args.query,
-                "items": items,
-            })),
+        match self.gw2.lookup_items(&args.query, args.limit).await {
+            Ok(items) => {
+                let mut payload = serde_json::json!({
+                    "query": args.query,
+                    "items": items,
+                });
+                if items.is_empty() && args.query.trim().parse::<u64>().is_err() {
+                    payload["hint"] = serde_json::json!(
+                        "No items matched in local SQLite item_cache. Pass a numeric GW2 item ID to fetch directly from /v2/items, or run `guild-wars-2-mcp --sync-items=tradable` (or `--sync-items`) to populate the local catalog."
+                    );
+                }
+                Self::ok_json(payload)
+            }
             Err(e) => Self::tool_err(e),
         }
     }
 
-    #[tool(description = "Get live Guild Wars 2 Trading Post buy order and sell listing prices for one or more item IDs or item names.")]
+    #[tool(description = "Get live Guild Wars 2 Trading Post buy order and sell listing prices for one or more item IDs or cached item names.")]
     async fn get_tp_prices(
         &self,
         Parameters(args): Parameters<TpPricesArgs>,
     ) -> Result<CallToolResult, McpError> {
         let mut ids = args.item_ids;
         for name in &args.item_names {
-            if let Ok(found) = self.gw2.lookup_items(&self.wiki, name, 3).await {
+            if let Ok(found) = self.gw2.lookup_items(name, 3).await {
                 if let Some(first) = found.first() {
                     ids.push(first.id);
                 }
@@ -398,7 +371,7 @@ impl Gw2McpServer {
         }
         if ids.is_empty() {
             return Self::tool_err(CoreError::NotFound(
-                "No matching items found to check Trading Post prices.".into(),
+                "No matching items found in local SQLite item_cache. Supply numeric item_ids or run `guild-wars-2-mcp --sync-items=tradable` to populate the local item catalog.".into(),
             ));
         }
         match self.gw2.get_tp_prices(&ids).await {
@@ -407,7 +380,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Find crafting recipes that produce a given GW2 item (by name or ID), including resolved ingredient names and live Trading Post ingredient costs.")]
+    #[tool(description = "Find crafting recipes that produce a given GW2 item (by numeric ID or cached item name), including resolved ingredient names and live Trading Post ingredient costs.")]
     async fn get_crafting_recipes(
         &self,
         Parameters(args): Parameters<CraftingRecipesArgs>,
@@ -415,11 +388,11 @@ impl Gw2McpServer {
         let item_id = if let Ok(id) = args.item.trim().parse::<u64>() {
             id
         } else {
-            match self.gw2.lookup_items(&self.wiki, &args.item, 3).await {
+            match self.gw2.lookup_items(&args.item, 3).await {
                 Ok(items) if !items.is_empty() => items[0].id,
                 Ok(_) => {
                     return Self::tool_err(CoreError::NotFound(format!(
-                        "Could not resolve item '{}'. Try search_wiki or lookup_item first.",
+                        "Could not resolve item '{}' from local SQLite item_cache. Pass a numeric GW2 item ID or run `guild-wars-2-mcp --sync-items` to populate the local catalog.",
                         args.item
                     )));
                 }
@@ -435,35 +408,6 @@ impl Gw2McpServer {
             Err(e) => Self::tool_err(e),
         }
     }
-
-    #[tool(description = "Search the official Guild Wars 2 Wiki (wiki.guildwars2.com) for guides, quests, achievements, events, items, builds, or lore.")]
-    async fn search_wiki(
-        &self,
-        Parameters(args): Parameters<WikiSearchArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        match self.wiki.search(&args.query, args.limit).await {
-            Ok(results) => Self::ok_json(serde_json::json!({
-                "query": args.query,
-                "results": results,
-            })),
-            Err(e) => Self::tool_err(e),
-        }
-    }
-
-    #[tool(description = "Read a Guild Wars 2 Wiki page's plain text and list of sections. Optionally specify a section name (e.g. 'Acquisition', 'Walkthrough') to focus on.")]
-    async fn get_wiki_page(
-        &self,
-        Parameters(args): Parameters<WikiPageArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        match self
-            .wiki
-            .get_page(&args.title, args.section.as_deref(), args.max_chars)
-            .await
-        {
-            Ok(page) => Self::ok_json(serde_json::to_value(page).unwrap_or_default()),
-            Err(e) => Self::tool_err(e),
-        }
-    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -472,7 +416,7 @@ impl ServerHandler for Gw2McpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("guild-wars-2-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Guild Wars 2 MCP server providing live account data (GW2 API v2) and GW2 Wiki lookups.",
+                "Guild Wars 2 MCP server serving official Guild Wars 2 API v2 data only (api.guildwars2.com/v2) with local SQLite caching. Does not access wiki.guildwars2.com; use web search for GW2 Wiki guides, container contents, vendor costs, NPCs, and Mystic Forge recipes.",
             )
     }
 }
@@ -485,12 +429,11 @@ mod tests {
     #[tokio::test]
     async fn test_mcp_tool_router_lists_all_tools() {
         let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
-        let gw2 = Gw2Client::new(cache.clone()).unwrap();
-        let wiki = WikiClient::new(cache).unwrap();
-        let server = Gw2McpServer::new(gw2, wiki, None);
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -506,10 +449,22 @@ mod tests {
             "lookup_item",
             "get_tp_prices",
             "get_crafting_recipes",
-            "search_wiki",
-            "get_wiki_page",
         ] {
             assert!(names.contains(&expected), "Missing MCP tool: {expected}");
         }
+        assert!(!names.contains(&"search_wiki"));
+        assert!(!names.contains(&"get_wiki_page"));
+    }
+
+    #[tokio::test]
+    async fn test_server_info_states_official_api_only() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
+
+        let info = server.get_info();
+        let instructions = info.instructions.expect("server instructions should be set");
+        assert!(instructions.contains("api.guildwars2.com/v2"));
+        assert!(instructions.contains("Does not access wiki.guildwars2.com"));
     }
 }

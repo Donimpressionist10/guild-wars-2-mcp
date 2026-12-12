@@ -8,7 +8,6 @@ use tokio::sync::Mutex;
 use crate::cache::CacheStore;
 use crate::error::{CoreError, Result};
 use crate::format::{format_coins, format_playtime};
-use crate::wiki::WikiClient;
 
 const GW2_API_BASE: &str = "https://api.guildwars2.com/v2";
 const TOKENINFO_TTL_SECS: i64 = 120;
@@ -16,6 +15,46 @@ const CURRENCIES_TTL_SECS: i64 = 24 * 3600;
 const TP_PRICE_TTL_SECS: i64 = 180;
 const RECIPE_TTL_SECS: i64 = 24 * 3600;
 const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
+const SYNC_BATCH_SIZE: usize = 200;
+const SYNC_BATCH_DELAY: Duration = Duration::from_millis(250);
+const SYNC_RETRY_DELAY: Duration = Duration::from_secs(5);
+const SYNC_MAX_CONSECUTIVE_FAILURES: usize = 5;
+
+/// Scope of items to synchronize into the local SQLite `item_cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemSyncScope {
+    /// Sync every item ID listed by `/v2/items`.
+    All,
+    /// Sync only tradable item IDs listed by `/v2/commerce/prices`.
+    Tradable,
+}
+
+impl ItemSyncScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Tradable => "tradable",
+        }
+    }
+
+    fn id_endpoint(self) -> &'static str {
+        match self {
+            Self::All => "/items",
+            Self::Tradable => "/commerce/prices",
+        }
+    }
+}
+
+/// Summary returned by [`Gw2Client::sync_items`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemSyncReport {
+    pub scope: String,
+    pub total_remote_ids: usize,
+    pub already_cached: usize,
+    pub fetched: usize,
+    pub failed_batches: usize,
+    pub interrupted: bool,
+}
 
 /// Simple token-bucket rate limiter staying safely under ArenaNet's 300 req/min limit.
 struct RateLimiter {
@@ -57,6 +96,7 @@ pub struct Gw2Client {
     http: Client,
     cache: CacheStore,
     limiter: Arc<Mutex<RateLimiter>>,
+    base_url: String,
 }
 
 // === Official GW2 API Models ===
@@ -356,16 +396,21 @@ pub struct OwnedItemMatch {
 
 impl Gw2Client {
     pub fn new(cache: CacheStore) -> Result<Self> {
+        Self::with_base_url(cache, GW2_API_BASE)
+    }
+
+    pub fn with_base_url(cache: CacheStore, base_url: impl Into<String>) -> Result<Self> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
-            .user_agent("GW2AICompanion/0.1")
+            .user_agent("guild-wars-2-mcp/0.1")
             .timeout(Duration::from_secs(20))
             .build()?;
         Ok(Self {
             http,
             cache,
             limiter: Arc::new(Mutex::new(RateLimiter::new(150.0, 4.5))),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
         })
     }
 
@@ -389,7 +434,7 @@ impl Gw2Client {
         api_key: Option<&str>,
     ) -> Result<T> {
         self.acquire_rate_limit().await;
-        let url = format!("{GW2_API_BASE}{path}");
+        let url = format!("{}{path}", self.base_url);
         let mut req = self.http.get(&url);
         if let Some(key) = api_key {
             req = req.bearer_auth(key);
@@ -560,60 +605,201 @@ impl Gw2Client {
         Ok(map)
     }
 
-    /// Resolve items either by numeric ID, local SQLite cache, or GW2 Wiki Semantic MediaWiki lookup.
-    pub async fn lookup_items(
-        &self,
-        wiki: &WikiClient,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<ItemInfo>> {
+    /// Resolve items purely from SQLite `item_cache` and `/v2/items` (numeric IDs).
+    pub async fn lookup_items(&self, query: &str, limit: usize) -> Result<Vec<ItemInfo>> {
         let trimmed = query.trim();
         let limit = limit.clamp(1, 20);
+
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
 
         if let Ok(id) = trimmed.parse::<u64>() {
             let map = self.get_items_by_ids(&[id]).await?;
             return Ok(map.into_values().collect());
         }
 
-        // 1. Check local SQLite cache first
-        let mut found = self.cache.search_items_by_name(trimmed, limit).await?;
-        let mut seen: HashSet<u64> = found.iter().map(|i| i.id).collect();
+        self.cache.search_items_by_name(trimmed, limit).await
+    }
 
-        // 2. Supplement with GW2 Wiki SMW `Has game id` lookup if we have fewer than 5 hits
-        if found.len() < 5 {
-            if let Ok(smw_ids) = wiki.find_item_ids_by_name(trimmed, limit).await {
-                let new_ids: Vec<u64> = smw_ids
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .filter(|id| !seen.contains(id))
-                    .collect();
-                if !new_ids.is_empty() {
-                    if let Ok(fetched) = self.get_items_by_ids(&new_ids).await {
-                        for item in fetched.into_values() {
-                            if seen.insert(item.id) {
-                                found.push(item);
-                            }
+    /// Incrementally populate SQLite `item_cache` from the official GW2 API v2.
+    ///
+    /// Fetches the target ID list from `/v2/commerce/prices` (`Tradable`) or `/v2/items` (`All`),
+    /// skips any item IDs already stored in `item_cache`, and fetches remaining items in polite,
+    /// rate-limited batches of 200. Pass an optional `shutdown` watch receiver to stop cleanly
+    /// between batches (all completed batches remain committed in SQLite).
+    pub async fn sync_items(
+        &self,
+        scope: ItemSyncScope,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<ItemSyncReport> {
+        self.sync_items_with_fetcher(
+            scope,
+            shutdown,
+            SYNC_BATCH_DELAY,
+            SYNC_RETRY_DELAY,
+            |endpoint| async move { self.get_json::<Vec<u64>>(endpoint, None).await },
+            |path| async move { self.get_json::<Vec<ItemInfo>>(&path, None).await },
+        )
+        .await
+    }
+
+    async fn sync_items_with_fetcher<FIds, FutIds, FBatch, FutBatch>(
+        &self,
+        scope: ItemSyncScope,
+        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        batch_delay: Duration,
+        retry_delay: Duration,
+        mut fetch_ids: FIds,
+        mut fetch_batch: FBatch,
+    ) -> Result<ItemSyncReport>
+    where
+        FIds: FnMut(&'static str) -> FutIds,
+        FutIds: std::future::Future<Output = Result<Vec<u64>>>,
+        FBatch: FnMut(String) -> FutBatch,
+        FutBatch: std::future::Future<Output = Result<Vec<ItemInfo>>>,
+    {
+        tracing::info!(
+            scope = scope.as_str(),
+            endpoint = scope.id_endpoint(),
+            "Fetching item ID catalog from GW2 API v2"
+        );
+        let remote_ids = fetch_ids(scope.id_endpoint()).await?;
+        let cached_ids = self.cache.get_cached_item_ids().await?;
+
+        let missing: Vec<u64> = remote_ids
+            .iter()
+            .copied()
+            .filter(|id| !cached_ids.contains(id))
+            .collect();
+
+        let mut report = ItemSyncReport {
+            scope: scope.as_str().to_string(),
+            total_remote_ids: remote_ids.len(),
+            already_cached: remote_ids.len().saturating_sub(missing.len()),
+            fetched: 0,
+            failed_batches: 0,
+            interrupted: false,
+        };
+
+        if missing.is_empty() {
+            tracing::info!(
+                scope = scope.as_str(),
+                total = report.total_remote_ids,
+                "Local item_cache is already up to date"
+            );
+            return Ok(report);
+        }
+
+        let total_batches = missing.len().div_ceil(SYNC_BATCH_SIZE);
+        tracing::info!(
+            scope = scope.as_str(),
+            total_remote_ids = report.total_remote_ids,
+            already_cached = report.already_cached,
+            missing = missing.len(),
+            batches = total_batches,
+            "Starting incremental GW2 item catalog sync"
+        );
+
+        let mut consecutive_failures = 0usize;
+
+        for (batch_idx, chunk) in missing.chunks(SYNC_BATCH_SIZE).enumerate() {
+            if is_shutdown_requested(&shutdown) {
+                report.interrupted = true;
+                tracing::info!(
+                    fetched = report.fetched,
+                    remaining = missing.len().saturating_sub(batch_idx * SYNC_BATCH_SIZE),
+                    "Item sync interrupted; completed batches are saved in SQLite"
+                );
+                break;
+            }
+
+            if batch_idx > 0
+                && !batch_delay.is_zero()
+                && sleep_or_shutdown(batch_delay, &mut shutdown).await
+            {
+                report.interrupted = true;
+                tracing::info!(
+                    fetched = report.fetched,
+                    remaining = missing.len().saturating_sub(batch_idx * SYNC_BATCH_SIZE),
+                    "Item sync interrupted; completed batches are saved in SQLite"
+                );
+                break;
+            }
+
+            let ids_param = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let path = format!("/items?ids={ids_param}");
+
+            let mut attempt = 0u8;
+            loop {
+                match fetch_batch(path.clone()).await {
+                    Ok(fetched) => {
+                        consecutive_failures = 0;
+                        self.cache.put_items(&fetched).await?;
+                        report.fetched += fetched.len();
+                        break;
+                    }
+                    Err(CoreError::ApiError { status: 404, .. }) => {
+                        // Obsolete or unlisted item IDs can return 404
+                        consecutive_failures = 0;
+                        tracing::debug!(batch = batch_idx + 1, "Skipped 404 item batch");
+                        break;
+                    }
+                    Err(CoreError::ApiError { status, ref message })
+                        if matches!(status, 429 | 502 | 503 | 504) && attempt == 0 =>
+                    {
+                        attempt += 1;
+                        tracing::warn!(
+                            batch = batch_idx + 1,
+                            status,
+                            message = %message,
+                            "Transient GW2 API error during item sync; backing off before retry"
+                        );
+                        if !retry_delay.is_zero()
+                            && sleep_or_shutdown(retry_delay, &mut shutdown).await
+                        {
+                            report.interrupted = true;
+                            break;
                         }
+                    }
+                    Err(err) => {
+                        report.failed_batches += 1;
+                        consecutive_failures += 1;
+                        tracing::warn!(
+                            batch = batch_idx + 1,
+                            total_batches,
+                            error = %err,
+                            "Failed to fetch item sync batch"
+                        );
+                        if consecutive_failures >= SYNC_MAX_CONSECUTIVE_FAILURES {
+                            return Err(err);
+                        }
+                        break;
                     }
                 }
             }
+
+            if report.interrupted {
+                break;
+            }
+
+            let done_batches = batch_idx + 1;
+            if done_batches % 25 == 0 || done_batches == total_batches {
+                tracing::info!(
+                    scope = scope.as_str(),
+                    batches = format!("{done_batches}/{total_batches}"),
+                    fetched = report.fetched,
+                    failed_batches = report.failed_batches,
+                    "Item catalog sync progress"
+                );
+            }
         }
 
-        // Prioritize exact / prefix matches
-        let q_lower = trimmed.to_lowercase();
-        found.sort_by_key(|item| {
-            let name_lower = item.name.to_lowercase();
-            let rank = if name_lower == q_lower {
-                0
-            } else if name_lower.starts_with(&q_lower) {
-                1
-            } else {
-                2
-            };
-            (rank, item.name.len())
-        });
-        found.truncate(limit);
-        Ok(found)
+        Ok(report)
     }
 
     /// Search bank, material storage, shared inventory, and character bags for items matching `query`.
@@ -1252,7 +1438,7 @@ impl Gw2Client {
                 Ok(serde_json::json!({
                     "category": "skins",
                     "total_unlocked": unlocked_ids.len(),
-                    "note": "To check a specific skin, look up its skin ID via the wiki or item details and check against unlocked skin IDs.",
+                    "note": "To check a specific skin, look up its skin ID via item details (lookup_item) or web search and check against unlocked skin IDs.",
                     "sample_count": unlocked_ids.len(),
                 }))
             }
@@ -1685,6 +1871,28 @@ fn build_character_inventory_report(
     })
 }
 
+fn is_shutdown_requested(shutdown: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    shutdown.as_ref().map(|rx| *rx.borrow()).unwrap_or(false)
+}
+
+async fn sleep_or_shutdown(
+    duration: Duration,
+    shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    let Some(rx) = shutdown.as_mut() else {
+        tokio::time::sleep(duration).await;
+        return false;
+    };
+
+    if *rx.borrow() {
+        return true;
+    }
+
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        res = rx.changed() => res.is_err() || *rx.borrow(),
+    }
+}
 fn short_key_fingerprint(key: &str) -> String {
     // Non-reversible short identifier for local TTL cache keying (avoids storing raw key in cache_key)
     use std::hash::{Hash, Hasher};
@@ -1696,6 +1904,7 @@ fn short_key_fingerprint(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn sample_item(
         id: u64,
@@ -1717,6 +1926,10 @@ mod tests {
             flags: flags.iter().map(|s| s.to_string()).collect(),
             details: None,
         }
+    }
+
+    fn mock_item(id: u64, name: &str) -> ItemInfo {
+        sample_item(id, name, "CraftingMaterial", "Exotic", 10, &[])
     }
 
     #[test]
@@ -1916,5 +2129,173 @@ mod tests {
         assert_eq!(filtered["summary"]["matched_slots"], 1);
         assert_eq!(filtered["bags"][0]["items"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["bags"][0]["items"][0]["name"], "Globs of Globby Goo");
+    }
+
+    fn mock_items_for_path(path: &str) -> Vec<ItemInfo> {
+        let ids_str = path.strip_prefix("/items?ids=").unwrap_or("");
+        ids_str
+            .split(',')
+            .filter_map(|part| part.parse::<u64>().ok())
+            .filter_map(|id| match id {
+                19721 => Some(mock_item(19721, "Glob of Ectoplasm")),
+                19976 => Some(mock_item(19976, "Mystic Coin")),
+                46738 => Some(mock_item(46738, "Deldrimor Steel Ingot")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_incremental_sync_items_and_lookup() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::new(cache.clone()).unwrap();
+
+        let requested_endpoints = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requested_batches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        // 1. Sync tradable items (/commerce/prices -> 19721, 19976)
+        let ep_log = requested_endpoints.clone();
+        let batch_log = requested_batches.clone();
+        let tradable = client
+            .sync_items_with_fetcher(
+                ItemSyncScope::Tradable,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+                move |endpoint| {
+                    ep_log.lock().unwrap().push(endpoint.to_string());
+                    async move { Ok(vec![19721, 19976]) }
+                },
+                move |path| {
+                    batch_log.lock().unwrap().push(path.clone());
+                    async move { Ok(mock_items_for_path(&path)) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(tradable.scope, "tradable");
+        assert_eq!(tradable.total_remote_ids, 2);
+        assert_eq!(tradable.already_cached, 0);
+        assert_eq!(tradable.fetched, 2);
+        assert!(!tradable.interrupted);
+        assert_eq!(requested_endpoints.lock().unwrap().as_slice(), &["/commerce/prices"]);
+        assert_eq!(requested_batches.lock().unwrap().as_slice(), &["/items?ids=19721,19976"]);
+
+        // 2. Re-running tradable sync is a no-op (incremental)
+        let rerun_batch_calls = Arc::new(AtomicUsize::new(0));
+        let counter = rerun_batch_calls.clone();
+        let rerun = client
+            .sync_items_with_fetcher(
+                ItemSyncScope::Tradable,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+                |_| async move { Ok(vec![19721, 19976]) },
+                move |path| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(mock_items_for_path(&path)) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rerun.already_cached, 2);
+        assert_eq!(rerun.fetched, 0);
+        assert_eq!(rerun_batch_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Sync all items (/items -> 19721, 19976, 46738): fetches only the 1 missing item
+        let ep_log = requested_endpoints.clone();
+        let batch_log = requested_batches.clone();
+        let all = client
+            .sync_items_with_fetcher(
+                ItemSyncScope::All,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+                move |endpoint| {
+                    ep_log.lock().unwrap().push(endpoint.to_string());
+                    async move { Ok(vec![19721, 19976, 46738]) }
+                },
+                move |path| {
+                    batch_log.lock().unwrap().push(path.clone());
+                    async move { Ok(mock_items_for_path(&path)) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.scope, "all");
+        assert_eq!(all.total_remote_ids, 3);
+        assert_eq!(all.already_cached, 2);
+        assert_eq!(all.fetched, 1);
+        assert_eq!(
+            requested_endpoints.lock().unwrap().as_slice(),
+            &["/commerce/prices", "/items"]
+        );
+        assert_eq!(
+            requested_batches.lock().unwrap().as_slice(),
+            &["/items?ids=19721,19976", "/items?ids=46738"]
+        );
+
+        // 4. lookup_items resolves purely from SQLite item_cache (by name and cached numeric ID)
+        let by_name = client.lookup_items("deldrimor", 5).await.unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].id, 46738);
+
+        let by_id = client.lookup_items("19721", 5).await.unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].name, "Glob of Ectoplasm");
+    }
+
+    #[tokio::test]
+    async fn test_sync_items_retries_transient_429_and_respects_shutdown() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::new(cache).unwrap();
+
+        // Retry once on 429 and succeed on second attempt
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let report = client
+            .sync_items_with_fetcher(
+                ItemSyncScope::Tradable,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+                |_| async move { Ok(vec![19721]) },
+                move |path| {
+                    let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            Err(CoreError::ApiError {
+                                status: 429,
+                                message: "rate limited".into(),
+                            })
+                        } else {
+                            Ok(mock_items_for_path(&path))
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.failed_batches, 0);
+
+        // Respect shutdown signal before fetching remaining batches
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let _keep_tx = tx;
+        let stopped = client
+            .sync_items_with_fetcher(
+                ItemSyncScope::All,
+                Some(rx),
+                Duration::ZERO,
+                Duration::ZERO,
+                |_| async move { Ok(vec![19721, 19976]) },
+                |_| async move { panic!("should not fetch when already shutting down") },
+            )
+            .await
+            .unwrap();
+        assert!(stopped.interrupted);
+        assert_eq!(stopped.already_cached, 1);
+        assert_eq!(stopped.fetched, 0);
     }
 }

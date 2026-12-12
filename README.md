@@ -2,14 +2,16 @@
 
 An unofficial, standalone Rust **Model Context Protocol (MCP)** server for **Guild Wars 2**, built with the official [`rmcp`](https://crates.io/crates/rmcp) SDK.
 
-It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs, and custom agents) to your live **Guild Wars 2 API v2** account data, Trading Post prices, crafting recipes, and the **Guild Wars 2 Wiki**, backed by a lightweight local SQLite cache.
+It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs, and custom agents) exclusively to the official **Guild Wars 2 API v2** (`api.guildwars2.com/v2`) — live account data, item definitions, Trading Post prices, and crafting recipes — backed by a lightweight local SQLite cache.
+
+> **Official GW2 API v2 only:** `guild-wars-2-mcp` does not scrape `wiki.guildwars2.com`. For GW2 Wiki guides, container contents, vendor costs, NPCs, or Mystic Forge recipes, use your host agent's built-in web search alongside this server.
 
 ## Features
 
 - **Dual MCP Transports**:
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
-- **15 GW2 & Wiki MCP Tools**:
+- **13 Official GW2 API v2 MCP Tools**:
   - **Account & Progression** *(requires GW2 API key)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional filtering.
@@ -21,19 +23,17 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `get_trading_post_activity` — active buy orders, sell listings, and delivery box gold/items.
     - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`).
     - `search_achievements` — search account achievement progress by name or ID.
-  - **Public Game Data & Wiki** *(no API key required)*:
-    - `lookup_item` — look up item definitions by name or numeric ID.
-    - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or names.
-    - `get_crafting_recipes` — crafting recipes for an output item with resolved ingredients and live Trading Post cost estimates.
-    - `search_wiki` — search the official Guild Wars 2 Wiki (`wiki.guildwars2.com`).
-    - `get_wiki_page` — read plain-text content and sections from a GW2 Wiki page.
-- **SQLite Caching**: Caches GW2 static definitions, prices, and wiki lookups locally (`data/gw2_cache.db`) to minimize upstream API calls and speed up responses.
+  - **Public Game Data** *(no API key required)*:
+    - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
+    - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
+    - `get_crafting_recipes` — crafting recipes for an output item (by numeric ID or cached item name) with resolved ingredients and live Trading Post cost estimates.
+- **SQLite Caching & Incremental Item Catalog Sync**: Caches GW2 static definitions, items, and Trading Post prices locally (`data/gw2_cache.db`). Includes a polite, rate-limited CLI command (`--sync-items=tradable` / `--sync-items`) to pre-populate `item_cache` for fast name-based lookups.
 - **Per-Request Key Isolation (HTTP)**: In Streamable HTTP mode, clients can pass a user's key per request via the `x-gw2-api-key` HTTP header (falling back to `GW2_API_KEY` if configured).
 
 ## Workspace Layout
 
-- `crates/gw2-core` — GW2 API v2 client, Guild Wars 2 Wiki client, formatting helpers, and SQLite cache layer.
-- `crates/guild-wars-2-mcp` — standalone MCP server binary exposing all tools over `stdio` and Streamable HTTP.
+- `crates/gw2-core` — GW2 API v2 client, formatting helpers, and SQLite cache layer.
+- `crates/guild-wars-2-mcp` — standalone MCP server binary exposing all tools over `stdio` and Streamable HTTP, plus the `--sync-items` catalog sync CLI.
 
 ## Prerequisites
 
@@ -63,6 +63,22 @@ cp .env.example .env
 | `MCP_BIND_ADDR` | `127.0.0.1:8080` | Bind address for Streamable HTTP mode. |
 | `CACHE_DATABASE_URL` | `sqlite://data/gw2_cache.db?mode=rwc` | SQLite connection string for the local cache database. |
 | `RUST_LOG` | `guild_wars_2_mcp=info,gw2_core=info` | Tracing log filter (always written to `stderr`). |
+
+## Syncing the Local Item Catalog (Optional, Recommended)
+
+Because the GW2 API v2 does not offer a server-side item name search endpoint, name-based calls to `lookup_item`, `get_tp_prices(item_names=...)`, and `get_crafting_recipes` resolve against your local SQLite `item_cache` (numeric item IDs always fetch live from `/v2/items`).
+
+You can populate `item_cache` incrementally using the built-in polite, rate-limited sync command (safe to interrupt with `Ctrl+C` and resume later — already-cached IDs are skipped):
+
+```bash
+# Fast: sync all tradable items listed on /v2/commerce/prices (~30k items)
+./target/release/guild-wars-2-mcp --sync-items=tradable
+
+# Complete: sync every item in /v2/items (~115k items)
+./target/release/guild-wars-2-mcp --sync-items
+```
+
+Progress logs are written to `stderr`, and a JSON summary report is printed to `stdout` when complete.
 
 ## Usage
 
