@@ -9,13 +9,14 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 - **Dual MCP Transports**:
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
-- **14 GW2 & Wiki MCP Tools**:
+- **15 GW2 & Wiki MCP Tools**:
   - **Account & Progression** *(requires GW2 API key)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional filtering.
     - `search_owned_items` — search bank, material storage, shared inventory, and character bags by item name or ID.
     - `list_characters` — list characters with profession, race, level, playtime, and crafting disciplines.
     - `get_character_details` — equipped gear, upgrades, infusions, selected stats, and crafting levels.
+    - `get_character_inventory` — inspect all bags and items carried by a character with bag types, item flags/binding/descriptions, material storage deposit status, vendor values, and live Trading Post prices.
     - `get_wizards_vault` — daily, weekly, and special Wizard's Vault objectives and Astral Acclaim rewards.
     - `get_trading_post_activity` — active buy orders, sell listings, and delivery box gold/items.
     - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`).

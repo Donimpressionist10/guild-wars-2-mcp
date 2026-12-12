@@ -48,6 +48,21 @@ pub struct CharacterDetailsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CharacterInventoryArgs {
+    /// Exact character name (call list_characters first if unsure).
+    pub character_name: String,
+    /// Include live Trading Post buy/sell prices for unbound tradable items (default: true).
+    #[serde(default = "default_true")]
+    pub include_tp_prices: bool,
+    /// Optional filter by item type substring (e.g. "Junk", "Trophy", "Consumable", "Container", "Armor", "Weapon", "CraftingMaterial").
+    #[serde(default)]
+    pub item_type: Option<String>,
+    /// Optional filter by rarity substring (e.g. "Junk", "Basic", "Fine", "Masterwork", "Rare", "Exotic", "Ascended", "Legendary").
+    #[serde(default)]
+    pub rarity: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckUnlocksArgs {
     /// Unlock category: "mounts", "dyes", "minis", "gliders", "titles", "outfits", or "skins".
     pub category: String,
@@ -255,6 +270,32 @@ impl Gw2McpServer {
         }
     }
 
+    #[tool(description = "Inspect all bags and items carried by a specific GW2 character, including bag types/slot usage, item rarity/type/binding/flags/descriptions, material storage deposit status, vendor values, and live Trading Post prices. Ideal for inventory triage and bag cleanup.")]
+    async fn get_character_inventory(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<CharacterInventoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.resolve_api_key(&ctx) {
+            Ok(k) => k,
+            Err(e) => return Self::tool_err(e),
+        };
+        match self
+            .gw2
+            .get_character_inventory(
+                &key,
+                &args.character_name,
+                args.include_tp_prices,
+                args.item_type.as_deref(),
+                args.rarity.as_deref(),
+            )
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
     #[tool(description = "Get the user's current Wizard's Vault daily, weekly, and special objectives along with progress and Astral Acclaim rewards.")]
     async fn get_wizards_vault(
         &self,
@@ -449,7 +490,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, wiki, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -457,6 +498,7 @@ mod tests {
             "search_owned_items",
             "list_characters",
             "get_character_details",
+            "get_character_inventory",
             "get_wizards_vault",
             "get_trading_post_activity",
             "check_unlocks",
