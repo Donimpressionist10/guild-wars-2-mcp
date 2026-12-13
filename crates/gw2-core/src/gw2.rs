@@ -899,117 +899,211 @@ impl Gw2Client {
         Ok(report)
     }
 
-    /// Search bank, material storage, shared inventory, and character bags for items matching each query in `queries`.
-    /// Fetches account storage once and returns grouped matches per query.
-    pub async fn search_owned_items<S: AsRef<str>>(
+    /// Search bank, material storage, shared inventory, and/or character bags for items matching
+    /// each query in `queries`. When `locations` is non-empty, only the ArenaNet endpoints required
+    /// for those locations are fetched (`"bank"`, `"materials"`, `"shared"`, `"characters"`,
+    /// `"character:<name>"`); otherwise all account storage locations are searched (plus all
+    /// characters when `include_characters` is true and the API key has the `characters` scope).
+    pub async fn search_owned_items<S: AsRef<str>, L: AsRef<str>>(
         &self,
         api_key: &str,
         queries: &[S],
         include_characters: bool,
+        locations: &[L],
         force_refresh: bool,
     ) -> Result<Vec<OwnedItemQueryResult>> {
+        let selection = OwnedLocationSelection::parse(locations, include_characters)?;
+
         if queries.is_empty() {
             return Ok(Vec::new());
         }
 
+        let required_perms: &[&str] = if selection.requires_characters_permission() {
+            &["inventories", "characters"]
+        } else {
+            &["inventories"]
+        };
         let token = self
-            .ensure_permissions(api_key, &["inventories"], force_refresh)
+            .ensure_permissions(api_key, required_perms, force_refresh)
             .await?;
         let has_characters = token.permissions.iter().any(|p| p == "characters");
+        let fetch_all_characters = selection.all_characters && has_characters;
+        let fetch_named_characters = !selection.all_characters && !selection.characters.is_empty();
 
         // Accumulate item_id -> (location -> count)
         let mut counts: HashMap<u64, BTreeMap<String, u64>> = HashMap::new();
 
-        let (bank_res, mats_res, shared_res) = tokio::join!(
-            self.get_account_json::<Vec<Option<InventorySlot>>>(
-                "/account/bank",
-                api_key,
-                force_refresh
-            ),
-            self.get_account_json::<Vec<MaterialEntry>>(
-                "/account/materials",
-                api_key,
-                force_refresh
-            ),
-            self.get_account_json::<Vec<Option<InventorySlot>>>(
-                "/account/inventory",
-                api_key,
-                force_refresh
-            ),
-        );
-
-        match bank_res {
-            Ok(bank) => {
-                for slot in bank.into_iter().flatten() {
-                    *counts
-                        .entry(slot.id)
-                        .or_default()
-                        .entry("Bank".to_string())
-                        .or_insert(0) += slot.count;
-                }
+        let bank_fut = async {
+            if selection.bank {
+                Some(
+                    self.get_account_json::<Vec<Option<InventorySlot>>>(
+                        "/account/bank",
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to fetch /account/bank during search_owned_items");
+        };
+        let mats_fut = async {
+            if selection.materials {
+                Some(
+                    self.get_account_json::<Vec<MaterialEntry>>(
+                        "/account/materials",
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
             }
-        }
-        match mats_res {
-            Ok(mats) => {
-                for mat in mats {
-                    if mat.count > 0 {
-                        *counts
-                            .entry(mat.id)
-                            .or_default()
-                            .entry("Material Storage".to_string())
-                            .or_insert(0) += mat.count;
+        };
+        let shared_fut = async {
+            if selection.shared {
+                Some(
+                    self.get_account_json::<Vec<Option<InventorySlot>>>(
+                        "/account/inventory",
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+        let all_chars_fut = async {
+            if fetch_all_characters {
+                Some(
+                    self.get_account_json::<Vec<CharacterFull>>(
+                        "/characters?ids=all",
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+        let named_chars_fut = async {
+            if !fetch_named_characters {
+                return Ok::<Vec<(String, CharacterInventoryResponse)>, CoreError>(Vec::new());
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for name in &selection.characters {
+                let client = self.clone();
+                let api_key = api_key.to_string();
+                let name = name.clone();
+                set.spawn(async move {
+                    let encoded = encode_path_segment(&name);
+                    let path = format!("/characters/{encoded}/inventory");
+                    let inv: CharacterInventoryResponse = client
+                        .get_account_json(&path, &api_key, force_refresh)
+                        .await
+                        .map_err(|err| match err {
+                            CoreError::ApiError { status: 404, .. } => CoreError::NotFound(format!(
+                                "Character '{name}' not found (call list_characters to check exact character names)."
+                            )),
+                            other => other,
+                        })?;
+                    Ok::<(String, CharacterInventoryResponse), CoreError>((name, inv))
+                });
+            }
+            let mut results = Vec::with_capacity(selection.characters.len());
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(pair)) => results.push(pair),
+                    Ok(Err(err)) => return Err(err),
+                    Err(join_err) => {
+                        return Err(CoreError::Other(format!(
+                            "Character inventory fetch task failed: {join_err}"
+                        )));
                     }
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to fetch /account/materials during search_owned_items");
-            }
-        }
-        match shared_res {
-            Ok(shared) => {
-                for slot in shared.into_iter().flatten() {
-                    *counts
-                        .entry(slot.id)
-                        .or_default()
-                        .entry("Shared Inventory".to_string())
-                        .or_insert(0) += slot.count;
+            Ok(results)
+        };
+
+        let (bank_res, mats_res, shared_res, all_chars_res, named_chars_res) = tokio::join!(
+            bank_fut,
+            mats_fut,
+            shared_fut,
+            all_chars_fut,
+            named_chars_fut,
+        );
+
+        let named_chars = named_chars_res?;
+
+        if let Some(res) = bank_res {
+            match res {
+                Ok(bank) => {
+                    for slot in bank.into_iter().flatten() {
+                        *counts
+                            .entry(slot.id)
+                            .or_default()
+                            .entry("Bank".to_string())
+                            .or_insert(0) += slot.count;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to fetch /account/bank during search_owned_items");
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to fetch /account/inventory during search_owned_items");
+        }
+        if let Some(res) = mats_res {
+            match res {
+                Ok(mats) => {
+                    for mat in mats {
+                        if mat.count > 0 {
+                            *counts
+                                .entry(mat.id)
+                                .or_default()
+                                .entry("Material Storage".to_string())
+                                .or_insert(0) += mat.count;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to fetch /account/materials during search_owned_items");
+                }
             }
         }
-
-        if include_characters && has_characters {
-            match self
-                .get_account_json::<Vec<CharacterFull>>(
-                    "/characters?ids=all",
-                    api_key,
-                    force_refresh,
-                )
-                .await
-            {
+        if let Some(res) = shared_res {
+            match res {
+                Ok(shared) => {
+                    for slot in shared.into_iter().flatten() {
+                        *counts
+                            .entry(slot.id)
+                            .or_default()
+                            .entry("Shared Inventory".to_string())
+                            .or_insert(0) += slot.count;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to fetch /account/inventory during search_owned_items");
+                }
+            }
+        }
+        if let Some(res) = all_chars_res {
+            match res {
                 Ok(chars) => {
                     for ch in chars {
                         let loc = format!("Character: {}", ch.name);
-                        for bag in ch.bags.into_iter().flatten() {
-                            for slot in bag.inventory.into_iter().flatten() {
-                                *counts
-                                    .entry(slot.id)
-                                    .or_default()
-                                    .entry(loc.clone())
-                                    .or_insert(0) += slot.count;
-                            }
-                        }
+                        accumulate_character_bags(&mut counts, &loc, ch.bags);
                     }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to fetch /characters?ids=all during search_owned_items");
                 }
             }
+        }
+        for (name, inv) in named_chars {
+            let loc = format!("Character: {name}");
+            accumulate_character_bags(&mut counts, &loc, inv.bags);
         }
 
         let all_numeric: Option<HashSet<u64>> = queries
@@ -1814,6 +1908,105 @@ fn filter_wallet_entries<S: AsRef<str>>(
         }));
     }
     out
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OwnedLocationSelection {
+    bank: bool,
+    materials: bool,
+    shared: bool,
+    all_characters: bool,
+    characters: Vec<String>,
+    /// True when the caller supplied a non-empty `locations` filter.
+    explicit: bool,
+}
+
+impl OwnedLocationSelection {
+    fn parse<L: AsRef<str>>(locations: &[L], include_characters: bool) -> Result<Self> {
+        if locations.is_empty() {
+            return Ok(Self {
+                bank: true,
+                materials: true,
+                shared: true,
+                all_characters: include_characters,
+                characters: Vec::new(),
+                explicit: false,
+            });
+        }
+
+        const CHAR_PREFIX: &str = "character:";
+        let mut selection = Self {
+            explicit: true,
+            ..Self::default()
+        };
+        let mut seen_chars: HashSet<String> = HashSet::new();
+
+        for raw in locations {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Other(
+                    "Invalid empty location filter. Supported: bank, materials, shared, characters, or character:<name>."
+                        .to_string(),
+                ));
+            }
+
+            if trimmed.eq_ignore_ascii_case("bank") {
+                selection.bank = true;
+            } else if trimmed.eq_ignore_ascii_case("materials") {
+                selection.materials = true;
+            } else if trimmed.eq_ignore_ascii_case("shared") {
+                selection.shared = true;
+            } else if trimmed.eq_ignore_ascii_case("characters") {
+                selection.all_characters = true;
+            } else if trimmed.len() >= CHAR_PREFIX.len()
+                && trimmed.is_char_boundary(CHAR_PREFIX.len())
+                && trimmed[..CHAR_PREFIX.len()].eq_ignore_ascii_case(CHAR_PREFIX)
+            {
+                let name = trimmed[CHAR_PREFIX.len()..].trim();
+                if name.is_empty() {
+                    return Err(CoreError::Other(
+                        "Invalid location 'character:' — expected a character name after 'character:' (e.g. 'character:Gunnar')."
+                            .to_string(),
+                    ));
+                }
+                if seen_chars.insert(name.to_lowercase()) {
+                    selection.characters.push(name.to_string());
+                }
+            } else {
+                return Err(CoreError::Other(format!(
+                    "Unsupported location '{trimmed}'. Supported: bank, materials, shared, characters, or character:<name>."
+                )));
+            }
+        }
+
+        // Fetching /characters?ids=all already includes every character's bags;
+        // drop individual character entries to avoid redundant requests and double-counting.
+        if selection.all_characters {
+            selection.characters.clear();
+        }
+
+        Ok(selection)
+    }
+
+    fn requires_characters_permission(&self) -> bool {
+        self.explicit && (self.all_characters || !self.characters.is_empty())
+    }
+}
+
+fn accumulate_character_bags(
+    counts: &mut HashMap<u64, BTreeMap<String, u64>>,
+    loc: &str,
+    bags: Vec<Option<CharacterBag>>,
+) {
+    for bag in bags.into_iter().flatten() {
+        for slot in bag.inventory.into_iter().flatten() {
+            *counts
+                .entry(slot.id)
+                .or_default()
+                .entry(loc.to_string())
+                .or_insert(0) += slot.count;
+        }
+    }
 }
 
 fn build_owned_item_match(
@@ -2991,7 +3184,7 @@ mod tests {
 
         let empty: &[&str] = &[];
         let owned = client
-            .search_owned_items("fake-key", empty, true, false)
+            .search_owned_items("fake-key", empty, true, empty, false)
             .await
             .unwrap();
         assert!(owned.is_empty());
@@ -3117,8 +3310,9 @@ mod tests {
         );
 
         // 2. search_owned_items with multiple queries fetches storage endpoints once
+        let no_locations: &[&str] = &[];
         let owned = client
-            .search_owned_items("test-key", &["ectoplasm", "19976"], true, false)
+            .search_owned_items("test-key", &["ectoplasm", "19976"], true, no_locations, false)
             .await
             .unwrap();
         assert_eq!(owned.len(), 2);
@@ -3244,8 +3438,9 @@ mod tests {
         .unwrap();
 
         // 1. Purely numeric search_owned_items resolves only requested owned IDs (skips unrequested 19721)
+        let no_locations: &[&str] = &[];
         let owned = client
-            .search_owned_items("test-key", &["19976", "46738"], true, false)
+            .search_owned_items("test-key", &["19976", "46738"], true, no_locations, false)
             .await
             .unwrap();
         assert_eq!(owned.len(), 2);
@@ -3472,8 +3667,9 @@ mod tests {
         assert_eq!(count_req("/account/wallet"), 2);
 
         // 3. Cross-tool cache sharing & force_refresh on search_owned_items / list_characters
+        let no_locations: &[&str] = &[];
         let owned = client
-            .search_owned_items("api-key-a", &["19721"], true, false)
+            .search_owned_items("api-key-a", &["19721"], true, no_locations, false)
             .await
             .unwrap();
         assert_eq!(owned[0].matches[0].total_count, 445); // bank(40) + mats(400) + char(5)
@@ -3491,7 +3687,7 @@ mod tests {
         // search_owned_items with force_refresh re-fetches bank/materials/inventory/characters
         version.store(5, Ordering::SeqCst);
         let owned_refreshed = client
-            .search_owned_items("api-key-a", &["19721"], true, true)
+            .search_owned_items("api-key-a", &["19721"], true, no_locations, true)
             .await
             .unwrap();
         assert_eq!(owned_refreshed[0].matches[0].total_count, 555); // bank(50) + mats(500) + char(5)
@@ -3815,5 +4011,393 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, CoreError::MissingPermission(ref s) if s == "wallet"));
+    }
+
+    #[test]
+    fn test_owned_location_selection_parsing() {
+        let empty: &[&str] = &[];
+        assert_eq!(
+            OwnedLocationSelection::parse(empty, true).unwrap(),
+            OwnedLocationSelection {
+                bank: true,
+                materials: true,
+                shared: true,
+                all_characters: true,
+                characters: vec![],
+                explicit: false,
+            }
+        );
+        assert_eq!(
+            OwnedLocationSelection::parse(empty, false).unwrap(),
+            OwnedLocationSelection {
+                bank: true,
+                materials: true,
+                shared: true,
+                all_characters: false,
+                characters: vec![],
+                explicit: false,
+            }
+        );
+
+        // Case-insensitive keywords, trimming, and include_characters ignored when explicit
+        let bm = OwnedLocationSelection::parse(&[" BANK ", "Materials"], true).unwrap();
+        assert_eq!(
+            bm,
+            OwnedLocationSelection {
+                bank: true,
+                materials: true,
+                shared: false,
+                all_characters: false,
+                characters: vec![],
+                explicit: true,
+            }
+        );
+        assert!(!bm.requires_characters_permission());
+
+        // Named character preserves casing, trims whitespace, deduplicates case-insensitively
+        let named = OwnedLocationSelection::parse(
+            &[
+                "Character:  Gunnar Ironbrew ",
+                "character:gunnar ironbrew",
+                "character:Astrid",
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            named,
+            OwnedLocationSelection {
+                bank: false,
+                materials: false,
+                shared: false,
+                all_characters: false,
+                characters: vec!["Gunnar Ironbrew".to_string(), "Astrid".to_string()],
+                explicit: true,
+            }
+        );
+        assert!(named.requires_characters_permission());
+
+        // Combining "characters" and "character:<name>" drops redundant individual characters
+        let combined =
+            OwnedLocationSelection::parse(&["characters", "character:Gunnar Ironbrew"], false)
+                .unwrap();
+        assert!(combined.all_characters);
+        assert!(combined.characters.is_empty());
+        assert!(combined.requires_characters_permission());
+
+        // Invalid entries fail with descriptive errors
+        for invalid in [
+            vec![""],
+            vec!["   "],
+            vec!["vault"],
+            vec!["bank", "bogus"],
+            vec!["character:"],
+            vec!["character:   "],
+        ] {
+            let err = OwnedLocationSelection::parse(&invalid, true).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Other(_)),
+                "Expected CoreError::Other for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_search_owned_items_locations_endpoint_selection_and_filtering() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-loc",
+                    "name": "test",
+                    "permissions": ["account", "inventories", "characters"]
+                })),
+                "/account/bank" => Ok(serde_json::json!([{"id": 19721, "count": 50}, null])),
+                "/account/materials" => Ok(serde_json::json!([
+                    {"id": 19721, "category": 5, "count": 200},
+                    {"id": 19976, "category": 5, "count": 30}
+                ])),
+                "/account/inventory" => Ok(serde_json::json!([{"id": 19976, "count": 10}])),
+                "/characters?ids=all" => Ok(serde_json::json!([
+                    {
+                        "name": "Gunnar Ironbrew",
+                        "race": "Norn",
+                        "gender": "Male",
+                        "profession": "Guardian",
+                        "level": 80,
+                        "bags": [{
+                            "id": 8932,
+                            "size": 20,
+                            "inventory": [
+                                {"id": 19721, "count": 5},
+                                {"id": 19976, "count": 3}
+                            ]
+                        }]
+                    },
+                    {
+                        "name": "Astrid",
+                        "race": "Human",
+                        "gender": "Female",
+                        "profession": "Mesmer",
+                        "level": 80,
+                        "bags": [{
+                            "id": 8932,
+                            "size": 20,
+                            "inventory": [{"id": 19721, "count": 7}]
+                        }]
+                    }
+                ])),
+                "/characters/Gunnar%20Ironbrew/inventory" => Ok(serde_json::json!({
+                    "bags": [{
+                        "id": 8932,
+                        "size": 20,
+                        "inventory": [
+                            {"id": 19721, "count": 5},
+                            {"id": 19976, "count": 3}
+                        ]
+                    }]
+                })),
+                "/characters/Astrid/inventory" => Ok(serde_json::json!({
+                    "bags": [{
+                        "id": 8932,
+                        "size": 20,
+                        "inventory": [{"id": 19721, "count": 7}]
+                    }]
+                })),
+                "/characters/Missing%20Hero/inventory" => Err(CoreError::ApiError {
+                    status: 404,
+                    message: "no such id".into(),
+                }),
+                p if p.starts_with("/items?ids=") => {
+                    Ok(serde_json::to_value(mock_items_for_path(p)).unwrap())
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let take_log = || -> Vec<String> { std::mem::take(&mut *req_log.lock().unwrap()) };
+
+        // 1. Invalid location fails fast before touching any endpoint (including /tokeninfo)
+        let invalid_err = client
+            .search_owned_items("loc-key", &["19721"], true, &["vault"], false)
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid_err, CoreError::Other(ref msg) if msg.contains("vault")));
+        assert!(take_log().is_empty());
+
+        // 2. ["bank", "materials"] skips /account/inventory and all character endpoints
+        let bm = client
+            .search_owned_items(
+                "loc-key",
+                &["19721", "19976"],
+                true,
+                &["bank", "materials"],
+                false,
+            )
+            .await
+            .unwrap();
+        let bm_reqs = take_log();
+        assert!(bm_reqs.iter().any(|p| p == "/account/bank"));
+        assert!(bm_reqs.iter().any(|p| p == "/account/materials"));
+        assert!(!bm_reqs.iter().any(|p| p == "/account/inventory"));
+        assert!(!bm_reqs.iter().any(|p| p.starts_with("/characters")));
+        assert_eq!(bm[0].matches[0].total_count, 250);
+        assert_eq!(bm[0].matches[0].locations.len(), 2);
+        assert_eq!(bm[1].matches[0].total_count, 30);
+        assert_eq!(bm[1].matches[0].locations[0].location, "Material Storage");
+
+        // 3. ["shared"] only hits /account/inventory
+        let shared = client
+            .search_owned_items("loc-key", &["19721", "19976"], true, &["shared"], true)
+            .await
+            .unwrap();
+        let shared_reqs = take_log();
+        assert!(shared_reqs.iter().any(|p| p == "/account/inventory"));
+        assert!(!shared_reqs.iter().any(|p| p == "/account/bank"));
+        assert!(!shared_reqs.iter().any(|p| p == "/account/materials"));
+        assert!(!shared_reqs.iter().any(|p| p.starts_with("/characters")));
+        assert_eq!(shared[0].match_count, 0);
+        assert_eq!(shared[1].matches[0].total_count, 10);
+        assert_eq!(
+            shared[1].matches[0].locations[0].location,
+            "Shared Inventory"
+        );
+
+        // 4. ["bank", "character:Gunnar Ironbrew"] hits /account/bank + /characters/Gunnar%20Ironbrew/inventory
+        //    and skips /characters?ids=all even when include_characters is false
+        let bank_char = client
+            .search_owned_items(
+                "loc-key",
+                &["19721", "19976"],
+                false,
+                &["bank", "character:Gunnar Ironbrew"],
+                true,
+            )
+            .await
+            .unwrap();
+        let bank_char_reqs = take_log();
+        assert!(bank_char_reqs.iter().any(|p| p == "/account/bank"));
+        assert!(
+            bank_char_reqs
+                .iter()
+                .any(|p| p == "/characters/Gunnar%20Ironbrew/inventory")
+        );
+        assert!(!bank_char_reqs.iter().any(|p| p == "/characters?ids=all"));
+        assert!(!bank_char_reqs.iter().any(|p| p == "/account/materials"));
+        assert!(!bank_char_reqs.iter().any(|p| p == "/account/inventory"));
+        assert_eq!(bank_char[0].matches[0].total_count, 55); // Bank(50) + Gunnar(5)
+        assert_eq!(bank_char[1].matches[0].total_count, 3);
+        assert_eq!(
+            bank_char[1].matches[0].locations[0].location,
+            "Character: Gunnar Ironbrew"
+        );
+
+        // 5. Multiple named characters hit only their per-character inventory endpoints
+        let two_chars = client
+            .search_owned_items(
+                "loc-key",
+                &["19721"],
+                true,
+                &["character:Gunnar Ironbrew", "character:Astrid"],
+                true,
+            )
+            .await
+            .unwrap();
+        let two_chars_reqs = take_log();
+        assert!(
+            two_chars_reqs
+                .iter()
+                .any(|p| p == "/characters/Gunnar%20Ironbrew/inventory")
+        );
+        assert!(
+            two_chars_reqs
+                .iter()
+                .any(|p| p == "/characters/Astrid/inventory")
+        );
+        assert!(!two_chars_reqs.iter().any(|p| p == "/characters?ids=all"));
+        assert!(!two_chars_reqs.iter().any(|p| p.starts_with("/account/")));
+        assert_eq!(two_chars[0].matches[0].total_count, 12); // Astrid(7) + Gunnar(5)
+
+        // 6. ["characters", "character:Gunnar Ironbrew"] fetches only /characters?ids=all (no double count)
+        let all_chars = client
+            .search_owned_items(
+                "loc-key",
+                &["19721"],
+                true,
+                &["characters", "character:Gunnar Ironbrew"],
+                true,
+            )
+            .await
+            .unwrap();
+        let all_chars_reqs = take_log();
+        assert!(all_chars_reqs.iter().any(|p| p == "/characters?ids=all"));
+        assert!(
+            !all_chars_reqs
+                .iter()
+                .any(|p| p == "/characters/Gunnar%20Ironbrew/inventory")
+        );
+        assert!(!all_chars_reqs.iter().any(|p| p.starts_with("/account/")));
+        assert_eq!(all_chars[0].matches[0].total_count, 12); // Astrid(7) + Gunnar(5)
+
+        // 7. Unknown named character returns CoreError::NotFound with character name
+        let missing_err = client
+            .search_owned_items(
+                "loc-key",
+                &["19721"],
+                true,
+                &["character:Missing Hero"],
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, CoreError::NotFound(ref msg) if msg.contains("Missing Hero")),
+            "Expected NotFound mentioning Missing Hero, got {missing_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_owned_items_locations_permissions() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-inv-only",
+                    "name": "inventories-only",
+                    "permissions": ["account", "inventories"]
+                })),
+                "/account/bank" => Ok(serde_json::json!([{"id": 19721, "count": 25}])),
+                "/account/materials" => Ok(serde_json::json!([])),
+                "/account/inventory" => Ok(serde_json::json!([])),
+                p if p.starts_with("/items?ids=") => {
+                    Ok(serde_json::to_value(mock_items_for_path(p)).unwrap())
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Default locations gracefully skips characters when 'characters' scope is absent
+        let no_locations: &[&str] = &[];
+        let res = client
+            .search_owned_items("inv-only-key", &["19721"], true, no_locations, false)
+            .await
+            .unwrap();
+        assert_eq!(res[0].matches[0].total_count, 25);
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/characters"))
+        );
+
+        // 2. Explicit account-only locations succeed without 'characters' scope
+        let bank_only = client
+            .search_owned_items("inv-only-key", &["19721"], true, &["bank"], false)
+            .await
+            .unwrap();
+        assert_eq!(bank_only[0].matches[0].total_count, 25);
+
+        // 3. Explicit "characters" or "character:<name>" fails with MissingPermission("characters")
+        let err_all = client
+            .search_owned_items("inv-only-key", &["19721"], true, &["characters"], false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_all, CoreError::MissingPermission(ref s) if s == "characters"));
+
+        let err_one = client
+            .search_owned_items(
+                "inv-only-key",
+                &["19721"],
+                true,
+                &["bank", "character:Gunnar"],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_one, CoreError::MissingPermission(ref s) if s == "characters"));
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/characters"))
+        );
     }
 }

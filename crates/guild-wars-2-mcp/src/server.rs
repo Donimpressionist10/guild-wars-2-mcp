@@ -27,6 +27,14 @@ where
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
+fn deserialize_null_vec_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct RefreshArgs {
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
@@ -48,7 +56,10 @@ pub struct WalletArgs {
 pub struct SearchOwnedItemsArgs {
     /// One or more item name substrings (e.g. ["ectoplasm", "mystic coin"]) or numeric GW2 item IDs.
     pub queries: Vec<String>,
-    /// Whether to also scan every character's bags (default: true). Requires 'characters' permission.
+    /// Optional storage locations to search: "bank", "materials", "shared", "characters", or "character:<name>" (e.g. ["bank", "materials", "character:Gunnar"]). Defaults to all locations when omitted or empty.
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
+    pub locations: Vec<String>,
+    /// Legacy flag to include all character bags when 'locations' is omitted or empty (default: true). Ignored when 'locations' is non-empty. Requires 'characters' permission.
     #[serde(default = "default_true")]
     pub include_characters: bool,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
@@ -217,7 +228,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Search the user's bank, material storage, shared inventory, and character bags for one or more item names or numeric item IDs in a single call. Returns grouped counts and locations per query.")]
+    #[tool(description = "Search the user's bank, material storage, shared inventory, and character bags for one or more item names or numeric item IDs in a single call. Optionally filter by storage locations (\"bank\", \"materials\", \"shared\", \"characters\", or \"character:<name>\") to only fetch the needed endpoints. Returns grouped counts and locations per query.")]
     async fn search_owned_items(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -233,6 +244,7 @@ impl Gw2McpServer {
                 &key,
                 &args.queries,
                 args.include_characters,
+                &args.locations,
                 args.force_refresh,
             )
             .await
@@ -548,13 +560,15 @@ mod tests {
             .unwrap_or_default();
         assert!(!wallet_required.iter().any(|v| v == "filters"));
 
-        // search_owned_items: required `queries: Vec<String>`, no singular `query`
+        // search_owned_items: required `queries: Vec<String>`, optional `locations: Vec<String>`, no singular `query`
         let owned_schema = schema_for("search_owned_items");
         let owned_props = owned_schema["properties"].as_object().unwrap();
         assert_eq!(owned_props["queries"]["type"], "array");
+        assert_eq!(owned_props["locations"]["type"], "array");
         assert!(!owned_props.contains_key("query"));
         let owned_required = owned_schema["required"].as_array().unwrap();
         assert!(owned_required.iter().any(|v| v == "queries"));
+        assert!(!owned_required.iter().any(|v| v == "locations"));
 
         // search_achievements: required `queries: Vec<String>`, no singular `query`
         let ach_schema = schema_for("search_achievements");
@@ -581,8 +595,23 @@ mod tests {
         let owned: SearchOwnedItemsArgs =
             serde_json::from_str(r#"{"queries":["ectoplasm","19976"]}"#).unwrap();
         assert_eq!(owned.queries, vec!["ectoplasm", "19976"]);
+        assert!(owned.locations.is_empty());
         assert!(owned.include_characters);
         assert!(!owned.force_refresh);
+
+        let owned_null_locs: SearchOwnedItemsArgs =
+            serde_json::from_str(r#"{"queries":["19721"],"locations":null}"#).unwrap();
+        assert!(owned_null_locs.locations.is_empty());
+
+        let owned_filtered: SearchOwnedItemsArgs = serde_json::from_str(
+            r#"{"queries":["19721"],"locations":["bank","materials","character:Gunnar Ironbrew"],"include_characters":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            owned_filtered.locations,
+            vec!["bank", "materials", "character:Gunnar Ironbrew"]
+        );
+        assert!(!owned_filtered.include_characters);
 
         let achs: SearchAchievementsArgs =
             serde_json::from_str(r#"{"queries":["123","fractal"],"force_refresh":true}"#).unwrap();
