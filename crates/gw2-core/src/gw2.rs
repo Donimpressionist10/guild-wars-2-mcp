@@ -2112,15 +2112,15 @@ fn build_character_inventory_report(
             let item_type = info.map(|i| i.item_type.as_str()).unwrap_or("");
             let rarity = info.map(|i| i.rarity.as_str()).unwrap_or("");
 
-            if let Some(ref tn) = type_needle {
-                if !item_type.to_lowercase().contains(tn) {
-                    continue;
-                }
+            if let Some(ref tn) = type_needle
+                && !item_type.to_lowercase().contains(tn)
+            {
+                continue;
             }
-            if let Some(ref rn) = rarity_needle {
-                if !rarity.to_lowercase().contains(rn) {
-                    continue;
-                }
+            if let Some(ref rn) = rarity_needle
+                && !rarity.to_lowercase().contains(rn)
+            {
+                continue;
             }
 
             matched_slots += 1;
@@ -2188,38 +2188,39 @@ fn build_character_inventory_report(
                 }
             }
 
-            if let Some(mat_map) = material_storage {
-                if let Some(&stored_count) = mat_map.get(&slot.id) {
-                    depositable_material_slots += 1;
-                    entry.insert("depositable_material".into(), serde_json::json!(true));
-                    entry.insert(
-                        "material_storage_count".into(),
-                        serde_json::json!(stored_count),
-                    );
-                }
+            if let Some(mat_map) = material_storage
+                && let Some(&stored_count) = mat_map.get(&slot.id)
+            {
+                depositable_material_slots += 1;
+                entry.insert("depositable_material".into(), serde_json::json!(true));
+                entry.insert(
+                    "material_storage_count".into(),
+                    serde_json::json!(stored_count),
+                );
             }
 
-            if include_tp_prices && is_potentially_tradable(slot, info) {
-                if let Some(price) = price_map.get(&slot.id) {
-                    let buy_total = price.buys.unit_price.saturating_mul(slot.count);
-                    let sell_total = price.sells.unit_price.saturating_mul(slot.count);
-                    total_tp_buy_value_copper =
-                        total_tp_buy_value_copper.saturating_add(buy_total);
-                    total_tp_sell_value_copper =
-                        total_tp_sell_value_copper.saturating_add(sell_total);
-                    entry.insert(
-                        "tp_buy_unit".into(),
-                        serde_json::json!(format_coins(price.buys.unit_price as i64)),
-                    );
-                    entry.insert(
-                        "tp_sell_unit".into(),
-                        serde_json::json!(format_coins(price.sells.unit_price as i64)),
-                    );
-                    entry.insert(
-                        "tp_sell_total".into(),
-                        serde_json::json!(format_coins(sell_total as i64)),
-                    );
-                }
+            if include_tp_prices
+                && is_potentially_tradable(slot, info)
+                && let Some(price) = price_map.get(&slot.id)
+            {
+                let buy_total = price.buys.unit_price.saturating_mul(slot.count);
+                let sell_total = price.sells.unit_price.saturating_mul(slot.count);
+                total_tp_buy_value_copper =
+                    total_tp_buy_value_copper.saturating_add(buy_total);
+                total_tp_sell_value_copper =
+                    total_tp_sell_value_copper.saturating_add(sell_total);
+                entry.insert(
+                    "tp_buy_unit".into(),
+                    serde_json::json!(format_coins(price.buys.unit_price as i64)),
+                );
+                entry.insert(
+                    "tp_sell_unit".into(),
+                    serde_json::json!(format_coins(price.sells.unit_price as i64)),
+                );
+                entry.insert(
+                    "tp_sell_total".into(),
+                    serde_json::json!(format_coins(sell_total as i64)),
+                );
             }
 
             if !slot.upgrades.is_empty() {

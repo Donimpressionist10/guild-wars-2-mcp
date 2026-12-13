@@ -17,14 +17,12 @@ impl CacheStore {
         if let Some(path_str) = database_url
             .strip_prefix("sqlite://")
             .and_then(|s| s.split('?').next())
+            && !path_str.is_empty()
+            && path_str != ":memory:"
+            && let Some(parent) = Path::new(path_str).parent()
+            && !parent.as_os_str().is_empty()
         {
-            if !path_str.is_empty() && path_str != ":memory:" {
-                if let Some(parent) = Path::new(path_str).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-            }
+            let _ = std::fs::create_dir_all(parent);
         }
 
         let pool = SqlitePoolOptions::new()
@@ -314,7 +312,7 @@ mod tests {
             flags: vec![],
             details: None,
         };
-        cache.put_items(&[item.clone()]).await.unwrap();
+        cache.put_items(std::slice::from_ref(&item)).await.unwrap();
         let found = cache.search_items_by_name("ecto", 5).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, 19721);

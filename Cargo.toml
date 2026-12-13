@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/gw2-core",
     "crates/guild-wars-2-mcp",

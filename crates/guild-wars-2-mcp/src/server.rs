@@ -150,16 +150,15 @@ impl Gw2McpServer {
 
     /// Extract the user's GW2 API key from HTTP request headers (Streamable HTTP) or fallback env (stdio).
     fn resolve_api_key(&self, ctx: &RequestContext<RoleServer>) -> Result<String, CoreError> {
-        if let Some(parts) = ctx.extensions.get::<http::request::Parts>() {
-            if let Some(val) = parts
+        if let Some(parts) = ctx.extensions.get::<http::request::Parts>()
+            && let Some(val) = parts
                 .headers
                 .get(GW2_API_KEY_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                return Ok(val.to_string());
-            }
+        {
+            return Ok(val.to_string());
         }
         if let Some(ref fallback) = self.default_api_key {
             let trimmed = fallback.trim();
@@ -415,10 +414,10 @@ impl Gw2McpServer {
     ) -> Result<CallToolResult, McpError> {
         let mut ids = args.item_ids;
         for name in &args.item_names {
-            if let Ok(found) = self.gw2.lookup_items(name, 3).await {
-                if let Some(first) = found.first() {
-                    ids.push(first.id);
-                }
+            if let Ok(found) = self.gw2.lookup_items(name, 3).await
+                && let Some(first) = found.first()
+            {
+                ids.push(first.id);
             }
         }
         if ids.is_empty() {

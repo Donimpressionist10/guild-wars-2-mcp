@@ -655,7 +655,6 @@ dependencies = [
 name = "gw2-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "reqwest",
  "ring",
