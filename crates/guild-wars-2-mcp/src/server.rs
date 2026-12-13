@@ -20,11 +20,21 @@ pub struct Gw2McpServer {
 
 // === Tool Parameter Schemas ===
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RefreshArgs {
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WalletArgs {
     /// Optional currency name substrings to filter by (e.g. ["coin", "karma", "laurel", "astral"]). Leave empty for all non-zero currencies.
     #[serde(default)]
     pub filters: Vec<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -34,6 +44,9 @@ pub struct SearchOwnedItemsArgs {
     /// Whether to also scan every character's bags (default: true). Requires 'characters' permission.
     #[serde(default = "default_true")]
     pub include_characters: bool,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 fn default_true() -> bool {
@@ -44,6 +57,9 @@ fn default_true() -> bool {
 pub struct CharacterDetailsArgs {
     /// Exact character name (call list_characters first if unsure).
     pub character_name: String,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -59,6 +75,9 @@ pub struct CharacterInventoryArgs {
     /// Optional filter by rarity substring (e.g. "Junk", "Basic", "Fine", "Masterwork", "Rare", "Exotic", "Ascended", "Legendary").
     #[serde(default)]
     pub rarity: Option<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -68,12 +87,18 @@ pub struct CheckUnlocksArgs {
     /// Optional name substring to check specific unlocks (e.g. "shadow abyss" for dyes).
     #[serde(default)]
     pub query: Option<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchAchievementsArgs {
     /// One or more achievement name substrings or numeric achievement IDs.
     pub queries: Vec<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -153,12 +178,13 @@ impl Gw2McpServer {
     async fn get_account_summary(
         &self,
         ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RefreshArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_account_summary(&key).await {
+        match self.gw2.get_account_summary(&key, args.force_refresh).await {
             Ok(data) => Self::ok_json(data),
             Err(e) => Self::tool_err(e),
         }
@@ -174,7 +200,11 @@ impl Gw2McpServer {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_wallet(&key, &args.filters).await {
+        match self
+            .gw2
+            .get_wallet(&key, &args.filters, args.force_refresh)
+            .await
+        {
             Ok(data) => Self::ok_json(serde_json::json!({ "currencies": data })),
             Err(e) => Self::tool_err(e),
         }
@@ -192,7 +222,12 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .search_owned_items(&key, &args.queries, args.include_characters)
+            .search_owned_items(
+                &key,
+                &args.queries,
+                args.include_characters,
+                args.force_refresh,
+            )
             .await
         {
             Ok(results) => Self::ok_json(serde_json::json!({
@@ -206,12 +241,13 @@ impl Gw2McpServer {
     async fn list_characters(
         &self,
         ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RefreshArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.list_characters(&key).await {
+        match self.gw2.list_characters(&key, args.force_refresh).await {
             Ok(chars) => Self::ok_json(serde_json::json!({ "characters": chars })),
             Err(e) => Self::tool_err(e),
         }
@@ -229,7 +265,7 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .get_character_details(&key, &args.character_name)
+            .get_character_details(&key, &args.character_name, args.force_refresh)
             .await
         {
             Ok(data) => Self::ok_json(data),
@@ -255,6 +291,7 @@ impl Gw2McpServer {
                 args.include_tp_prices,
                 args.item_type.as_deref(),
                 args.rarity.as_deref(),
+                args.force_refresh,
             )
             .await
         {
@@ -267,12 +304,13 @@ impl Gw2McpServer {
     async fn get_wizards_vault(
         &self,
         ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RefreshArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_wizards_vault(&key).await {
+        match self.gw2.get_wizards_vault(&key, args.force_refresh).await {
             Ok(data) => Self::ok_json(data),
             Err(e) => Self::tool_err(e),
         }
@@ -282,12 +320,17 @@ impl Gw2McpServer {
     async fn get_trading_post_activity(
         &self,
         ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RefreshArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_trading_post_activity(&key).await {
+        match self
+            .gw2
+            .get_trading_post_activity(&key, args.force_refresh)
+            .await
+        {
             Ok(data) => Self::ok_json(data),
             Err(e) => Self::tool_err(e),
         }
@@ -305,7 +348,7 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .check_unlocks(&key, &args.category, args.query.as_deref())
+            .check_unlocks(&key, &args.category, args.query.as_deref(), args.force_refresh)
             .await
         {
             Ok(data) => Self::ok_json(data),
@@ -323,7 +366,11 @@ impl Gw2McpServer {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.search_achievements(&key, &args.queries).await {
+        match self
+            .gw2
+            .search_achievements(&key, &args.queries, args.force_refresh)
+            .await
+        {
             Ok(results) => Self::ok_json(serde_json::json!({
                 "results": results,
             })),
@@ -513,18 +560,84 @@ mod tests {
     fn test_batch_args_deserialization() {
         let default_wallet: WalletArgs = serde_json::from_str("{}").unwrap();
         assert!(default_wallet.filters.is_empty());
+        assert!(!default_wallet.force_refresh);
 
-        let filtered_wallet: WalletArgs =
-            serde_json::from_str(r#"{"filters":["coin","karma"]}"#).unwrap();
+        let filtered_wallet: WalletArgs = serde_json::from_str(
+            r#"{"filters":["coin","karma"],"force_refresh":true}"#,
+        )
+        .unwrap();
         assert_eq!(filtered_wallet.filters, vec!["coin", "karma"]);
+        assert!(filtered_wallet.force_refresh);
 
         let owned: SearchOwnedItemsArgs =
             serde_json::from_str(r#"{"queries":["ectoplasm","19976"]}"#).unwrap();
         assert_eq!(owned.queries, vec!["ectoplasm", "19976"]);
         assert!(owned.include_characters);
+        assert!(!owned.force_refresh);
 
         let achs: SearchAchievementsArgs =
-            serde_json::from_str(r#"{"queries":["123","fractal"]}"#).unwrap();
+            serde_json::from_str(r#"{"queries":["123","fractal"],"force_refresh":true}"#).unwrap();
         assert_eq!(achs.queries, vec!["123", "fractal"]);
+        assert!(achs.force_refresh);
+
+        let default_refresh: RefreshArgs = serde_json::from_str("{}").unwrap();
+        assert!(!default_refresh.force_refresh);
+        let enabled_refresh: RefreshArgs =
+            serde_json::from_str(r#"{"force_refresh":true}"#).unwrap();
+        assert!(enabled_refresh.force_refresh);
+    }
+
+    #[tokio::test]
+    async fn test_authenticated_tools_expose_optional_force_refresh() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
+
+        let tools = server.tool_router.list_all();
+        let schema_for = |name: &str| -> serde_json::Value {
+            let tool = tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("Missing tool {name}"));
+            serde_json::to_value(&*tool.input_schema).unwrap()
+        };
+
+        for auth_tool in [
+            "get_account_summary",
+            "get_wallet",
+            "search_owned_items",
+            "list_characters",
+            "get_character_details",
+            "get_character_inventory",
+            "get_wizards_vault",
+            "get_trading_post_activity",
+            "check_unlocks",
+            "search_achievements",
+        ] {
+            let schema = schema_for(auth_tool);
+            let props = schema["properties"].as_object().unwrap();
+            assert_eq!(
+                props["force_refresh"]["type"], "boolean",
+                "{auth_tool} should expose boolean force_refresh"
+            );
+            let required = schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|v| v == "force_refresh"),
+                "force_refresh must be optional on {auth_tool}"
+            );
+        }
+
+        for public_tool in ["lookup_item", "get_tp_prices", "get_crafting_recipes"] {
+            let schema = schema_for(public_tool);
+            let props = schema["properties"].as_object().unwrap();
+            assert!(
+                !props.contains_key("force_refresh"),
+                "Public tool {public_tool} should not expose account force_refresh"
+            );
+        }
     }
 }
