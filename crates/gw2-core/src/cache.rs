@@ -34,6 +34,7 @@ impl CacheStore {
 
         let store = Self { pool };
         store.init_schema().await?;
+        let _ = store.purge_expired().await;
         Ok(store)
     }
 
@@ -138,6 +139,15 @@ impl CacheStore {
         .await?;
 
         Ok(())
+    }
+
+    pub async fn purge_expired(&self) -> Result<u64> {
+        let now = Utc::now().timestamp();
+        let res = sqlx::query("DELETE FROM kv_cache WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn get_items(&self, ids: &[u64]) -> Result<Vec<ItemInfo>> {
@@ -348,5 +358,32 @@ mod tests {
         let literal_pct = cache.search_items_by_name("100%", 10).await.unwrap();
         let pct_ids: Vec<u64> = literal_pct.iter().map(|i| i.id).collect();
         assert_eq!(pct_ids, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn test_purge_expired_removes_only_expired_rows() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        cache
+            .set_json("account", "expired-past", &serde_json::json!(1), -10)
+            .await
+            .unwrap();
+        cache
+            .set_json("account", "expired-now", &serde_json::json!(2), 0)
+            .await
+            .unwrap();
+        cache
+            .set_json("account", "fresh", &serde_json::json!(3), 120)
+            .await
+            .unwrap();
+
+        let removed = cache.purge_expired().await.unwrap();
+        assert_eq!(removed, 2);
+
+        let expired: Option<serde_json::Value> =
+            cache.get_json("account", "expired-past").await.unwrap();
+        assert!(expired.is_none());
+
+        let fresh: Option<serde_json::Value> = cache.get_json("account", "fresh").await.unwrap();
+        assert_eq!(fresh, Some(serde_json::json!(3)));
     }
 }

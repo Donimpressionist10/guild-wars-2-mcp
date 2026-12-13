@@ -12,7 +12,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
 - **13 Official GW2 API v2 MCP Tools**:
-  - **Account & Progression** *(requires GW2 API key)*:
+  - **Account & Progression** *(requires GW2 API key; all tools cache authenticated responses locally for 150s and accept an optional `force_refresh: true` parameter to bypass the cache)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
     - `search_owned_items` — batch-search bank, material storage, shared inventory, and character bags for one or more item names or IDs (`queries`) in a single call.
@@ -27,7 +27,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
     - `get_crafting_recipes` — crafting recipes for an output item (by numeric ID or cached item name) with resolved ingredients and live Trading Post cost estimates.
-- **SQLite Caching & Incremental Item Catalog Sync**: Caches GW2 static definitions, items, and Trading Post prices locally (`data/gw2_cache.db`). Includes a polite, rate-limited CLI command (`--sync-items=tradable` / `--sync-items`) to pre-populate `item_cache` for fast name-based lookups.
+- **SQLite Caching & Incremental Item Catalog Sync**: Caches GW2 static definitions, items, Trading Post prices, and short-TTL (150s; `/tokeninfo` 120s) authenticated account snapshots locally in `data/gw2_cache.db` (persisted unencrypted on local disk, keyed by SHA-256 API key fingerprint, with expired rows purged on startup). Includes a polite, rate-limited CLI command (`--sync-items=tradable` / `--sync-items`) to pre-populate `item_cache` for fast name-based lookups.
 - **Per-Request Key Isolation (HTTP)**: In Streamable HTTP mode, clients can pass a user's key per request via the `x-gw2-api-key` HTTP header (falling back to `GW2_API_KEY` if configured).
 
 ## Workspace Layout

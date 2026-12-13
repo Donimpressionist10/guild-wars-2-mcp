@@ -658,6 +658,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
