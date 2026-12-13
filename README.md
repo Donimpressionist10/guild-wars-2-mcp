@@ -27,7 +27,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
     - `get_crafting_recipes` — crafting recipes for an output item (by numeric ID or cached item name) with resolved ingredients and live Trading Post cost estimates.
-- **SQLite Caching & Incremental Item Catalog Sync**: Caches GW2 static definitions, items, Trading Post prices, and short-TTL (150s) authenticated account snapshots locally (`data/gw2_cache.db`, keyed by non-reversible API key fingerprint). Includes a polite, rate-limited CLI command (`--sync-items=tradable` / `--sync-items`) to pre-populate `item_cache` for fast name-based lookups.
+- **SQLite Caching & Incremental Item Catalog Sync**: Caches GW2 static definitions, items, Trading Post prices, and short-TTL (150s; `/tokeninfo` 120s) authenticated account snapshots locally in `data/gw2_cache.db` (persisted unencrypted on local disk, keyed by SHA-256 API key fingerprint, with expired rows purged on startup). Includes a polite, rate-limited CLI command (`--sync-items=tradable` / `--sync-items`) to pre-populate `item_cache` for fast name-based lookups.
 - **Per-Request Key Isolation (HTTP)**: In Streamable HTTP mode, clients can pass a user's key per request via the `x-gw2-api-key` HTTP header (falling back to `GW2_API_KEY` if configured).
 
 ## Workspace Layout

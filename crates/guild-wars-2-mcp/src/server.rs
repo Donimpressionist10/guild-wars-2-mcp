@@ -20,10 +20,17 @@ pub struct Gw2McpServer {
 
 // === Tool Parameter Schemas ===
 
+fn deserialize_null_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct RefreshArgs {
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -33,7 +40,7 @@ pub struct WalletArgs {
     #[serde(default)]
     pub filters: Vec<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -45,7 +52,7 @@ pub struct SearchOwnedItemsArgs {
     #[serde(default = "default_true")]
     pub include_characters: bool,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -58,7 +65,7 @@ pub struct CharacterDetailsArgs {
     /// Exact character name (call list_characters first if unsure).
     pub character_name: String,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -76,7 +83,7 @@ pub struct CharacterInventoryArgs {
     #[serde(default)]
     pub rarity: Option<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -88,7 +95,7 @@ pub struct CheckUnlocksArgs {
     #[serde(default)]
     pub query: Option<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -97,7 +104,7 @@ pub struct SearchAchievementsArgs {
     /// One or more achievement name substrings or numeric achievement IDs.
     pub queries: Vec<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
 
@@ -155,8 +162,9 @@ impl Gw2McpServer {
             }
         }
         if let Some(ref fallback) = self.default_api_key {
-            if !fallback.trim().is_empty() {
-                return Ok(fallback.clone());
+            let trimmed = fallback.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
             }
         }
         Err(CoreError::MissingApiKey)
@@ -460,7 +468,7 @@ impl ServerHandler for Gw2McpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("guild-wars-2-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Guild Wars 2 MCP server serving official Guild Wars 2 API v2 data only (api.guildwars2.com/v2) with local SQLite caching. Does not access wiki.guildwars2.com; use web search for GW2 Wiki guides, container contents, vendor costs, NPCs, and Mystic Forge recipes.",
+                "Guild Wars 2 MCP server serving official Guild Wars 2 API v2 data only (api.guildwars2.com/v2) with local SQLite caching. Authenticated account endpoints are cached locally for 150s; pass `force_refresh: true` only when fresh post-action account state is needed. Does not access wiki.guildwars2.com; use web search for GW2 Wiki guides, container contents, vendor costs, NPCs, and Mystic Forge recipes.",
             )
     }
 }
@@ -509,6 +517,8 @@ mod tests {
         let info = server.get_info();
         let instructions = info.instructions.expect("server instructions should be set");
         assert!(instructions.contains("api.guildwars2.com/v2"));
+        assert!(instructions.contains("150s"));
+        assert!(instructions.contains("force_refresh"));
         assert!(instructions.contains("Does not access wiki.guildwars2.com"));
     }
 
@@ -582,9 +592,29 @@ mod tests {
 
         let default_refresh: RefreshArgs = serde_json::from_str("{}").unwrap();
         assert!(!default_refresh.force_refresh);
+        let null_refresh: RefreshArgs =
+            serde_json::from_str(r#"{"force_refresh":null}"#).unwrap();
+        assert!(!null_refresh.force_refresh);
         let enabled_refresh: RefreshArgs =
             serde_json::from_str(r#"{"force_refresh":true}"#).unwrap();
         assert!(enabled_refresh.force_refresh);
+
+        let details: CharacterDetailsArgs =
+            serde_json::from_str(r#"{"character_name":"Gunnar Ironbrew","force_refresh":null}"#)
+                .unwrap();
+        assert_eq!(details.character_name, "Gunnar Ironbrew");
+        assert!(!details.force_refresh);
+
+        let inv: CharacterInventoryArgs =
+            serde_json::from_str(r#"{"character_name":"Gunnar Ironbrew","force_refresh":true}"#)
+                .unwrap();
+        assert!(inv.include_tp_prices);
+        assert!(inv.force_refresh);
+
+        let unlocks: CheckUnlocksArgs =
+            serde_json::from_str(r#"{"category":"dyes","force_refresh":null}"#).unwrap();
+        assert_eq!(unlocks.category, "dyes");
+        assert!(!unlocks.force_refresh);
     }
 
     #[tokio::test]

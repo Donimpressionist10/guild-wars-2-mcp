@@ -89,7 +89,8 @@ async fn main() -> Result<()> {
 
     let default_api_key = std::env::var("GW2_API_KEY")
         .ok()
-        .filter(|s| !s.trim().is_empty());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     if mode == CliMode::Stdio {
         tracing::info!("Starting guild-wars-2-mcp in stdio transport mode");

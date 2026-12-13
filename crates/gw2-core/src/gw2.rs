@@ -476,7 +476,7 @@ impl Gw2Client {
         let url = format!("{}{path}", self.base_url);
         let mut req = self.http.get(&url);
         if let Some(key) = api_key {
-            req = req.bearer_auth(key);
+            req = req.bearer_auth(key.trim());
         }
 
         let resp = req.send().await?;
@@ -496,6 +496,47 @@ impl Gw2Client {
         Ok(resp.json::<T>().await?)
     }
 
+    async fn get_cached_auth_json<T: Serialize + DeserializeOwned>(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+        path: &str,
+        api_key: &str,
+        ttl_secs: i64,
+        force_refresh: bool,
+    ) -> Result<T> {
+        let api_key = api_key.trim();
+        if !force_refresh {
+            match self.cache.get_json::<T>(namespace, cache_key).await {
+                Ok(Some(cached)) => return Ok(cached),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        namespace,
+                        endpoint = path,
+                        error = %err,
+                        "Failed to read authenticated response from SQLite cache; falling back to live GW2 API"
+                    );
+                }
+            }
+        }
+
+        let fetched: T = self.get_json(path, Some(api_key)).await?;
+        if let Err(err) = self
+            .cache
+            .set_json(namespace, cache_key, &fetched, ttl_secs)
+            .await
+        {
+            tracing::warn!(
+                namespace,
+                endpoint = path,
+                error = %err,
+                "Failed to write authenticated response to SQLite cache"
+            );
+        }
+        Ok(fetched)
+    }
+
     async fn get_account_json<T: Serialize + DeserializeOwned>(
         &self,
         path: &str,
@@ -503,33 +544,15 @@ impl Gw2Client {
         force_refresh: bool,
     ) -> Result<T> {
         let cache_key = account_cache_key(api_key, path);
-        if !force_refresh
-            && let Some(cached) = self
-                .cache
-                .get_json::<T>(ACCOUNT_CACHE_NAMESPACE, &cache_key)
-                .await?
-        {
-            return Ok(cached);
-        }
-
-        let fetched: T = self.get_json(path, Some(api_key)).await?;
-        if let Err(err) = self
-            .cache
-            .set_json(
-                ACCOUNT_CACHE_NAMESPACE,
-                &cache_key,
-                &fetched,
-                ACCOUNT_CACHE_TTL_SECS,
-            )
-            .await
-        {
-            tracing::warn!(
-                endpoint = path,
-                error = %err,
-                "Failed to write authenticated account response to SQLite cache"
-            );
-        }
-        Ok(fetched)
+        self.get_cached_auth_json(
+            ACCOUNT_CACHE_NAMESPACE,
+            &cache_key,
+            path,
+            api_key,
+            ACCOUNT_CACHE_TTL_SECS,
+            force_refresh,
+        )
+        .await
     }
 
     pub async fn token_info(&self, api_key: &str) -> Result<TokenInfo> {
@@ -542,17 +565,15 @@ impl Gw2Client {
         force_refresh: bool,
     ) -> Result<TokenInfo> {
         let key_tag = short_key_fingerprint(api_key);
-        if !force_refresh
-            && let Some(cached) = self.cache.get_json::<TokenInfo>("tokeninfo", &key_tag).await?
-        {
-            return Ok(cached);
-        }
-        let info: TokenInfo = self.get_json("/tokeninfo", Some(api_key)).await?;
-        let _ = self
-            .cache
-            .set_json("tokeninfo", &key_tag, &info, TOKENINFO_TTL_SECS)
-            .await;
-        Ok(info)
+        self.get_cached_auth_json(
+            "tokeninfo",
+            &key_tag,
+            "/tokeninfo",
+            api_key,
+            TOKENINFO_TTL_SECS,
+            force_refresh,
+        )
+        .await
     }
 
     pub async fn ensure_permission(&self, api_key: &str, scope: &str) -> Result<TokenInfo> {
@@ -917,56 +938,76 @@ impl Gw2Client {
             ),
         );
 
-        if let Ok(bank) = bank_res {
-            for slot in bank.into_iter().flatten() {
-                *counts
-                    .entry(slot.id)
-                    .or_default()
-                    .entry("Bank".to_string())
-                    .or_insert(0) += slot.count;
-            }
-        }
-        if let Ok(mats) = mats_res {
-            for mat in mats {
-                if mat.count > 0 {
+        match bank_res {
+            Ok(bank) => {
+                for slot in bank.into_iter().flatten() {
                     *counts
-                        .entry(mat.id)
+                        .entry(slot.id)
                         .or_default()
-                        .entry("Material Storage".to_string())
-                        .or_insert(0) += mat.count;
+                        .entry("Bank".to_string())
+                        .or_insert(0) += slot.count;
                 }
             }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/bank during search_owned_items");
+            }
         }
-        if let Ok(shared) = shared_res {
-            for slot in shared.into_iter().flatten() {
-                *counts
-                    .entry(slot.id)
-                    .or_default()
-                    .entry("Shared Inventory".to_string())
-                    .or_insert(0) += slot.count;
+        match mats_res {
+            Ok(mats) => {
+                for mat in mats {
+                    if mat.count > 0 {
+                        *counts
+                            .entry(mat.id)
+                            .or_default()
+                            .entry("Material Storage".to_string())
+                            .or_insert(0) += mat.count;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/materials during search_owned_items");
+            }
+        }
+        match shared_res {
+            Ok(shared) => {
+                for slot in shared.into_iter().flatten() {
+                    *counts
+                        .entry(slot.id)
+                        .or_default()
+                        .entry("Shared Inventory".to_string())
+                        .or_insert(0) += slot.count;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/inventory during search_owned_items");
             }
         }
 
-        if include_characters
-            && has_characters
-            && let Ok(chars) = self
+        if include_characters && has_characters {
+            match self
                 .get_account_json::<Vec<CharacterFull>>(
                     "/characters?ids=all",
                     api_key,
                     force_refresh,
                 )
                 .await
-        {
-            for ch in chars {
-                let loc = format!("Character: {}", ch.name);
-                for bag in ch.bags.into_iter().flatten() {
-                    for slot in bag.inventory.into_iter().flatten() {
-                        *counts
-                            .entry(slot.id)
-                            .or_default()
-                            .entry(loc.clone())
-                            .or_insert(0) += slot.count;
+            {
+                Ok(chars) => {
+                    for ch in chars {
+                        let loc = format!("Character: {}", ch.name);
+                        for bag in ch.bags.into_iter().flatten() {
+                            for slot in bag.inventory.into_iter().flatten() {
+                                *counts
+                                    .entry(slot.id)
+                                    .or_default()
+                                    .entry(loc.clone())
+                                    .or_insert(0) += slot.count;
+                            }
+                        }
                     }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to fetch /characters?ids=all during search_owned_items");
                 }
             }
         }
@@ -1118,12 +1159,18 @@ impl Gw2Client {
         );
         let inventory = inv_res?;
 
-        let material_storage: Option<HashMap<u64, u64>> = mats_res.ok().map(|entries| {
-            entries
-                .into_iter()
-                .map(|m| (m.id, m.count))
-                .collect::<HashMap<_, _>>()
-        });
+        let material_storage: Option<HashMap<u64, u64>> = match mats_res {
+            Ok(entries) => Some(
+                entries
+                    .into_iter()
+                    .map(|m| (m.id, m.count))
+                    .collect::<HashMap<_, _>>(),
+            ),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/materials for character inventory; continuing without material storage status");
+                None
+            }
+        };
 
         let mut all_ids: Vec<u64> = Vec::new();
         for bag in inventory.bags.iter().flatten() {
@@ -1196,10 +1243,32 @@ impl Gw2Client {
             ),
         );
 
+        let daily = match daily {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/daily");
+                None
+            }
+        };
+        let weekly = match weekly {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/weekly");
+                None
+            }
+        };
+        let special = match special {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/special");
+                None
+            }
+        };
+
         Ok(serde_json::json!({
-            "daily": daily.ok(),
-            "weekly": weekly.ok(),
-            "special": special.ok(),
+            "daily": daily,
+            "weekly": weekly,
+            "special": special,
         }))
     }
 
@@ -2273,11 +2342,15 @@ async fn sleep_or_shutdown(
     }
 }
 fn short_key_fingerprint(key: &str) -> String {
-    // Non-reversible short identifier for local TTL cache keying (avoids storing raw key in cache_key)
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    // Non-reversible, deterministic SHA-256 fingerprint for local TTL cache keying
+    // (avoids storing raw API keys in SQLite and isolates multi-user keys in HTTP mode).
+    use std::fmt::Write as _;
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.trim().as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn account_cache_key(api_key: &str, path: &str) -> String {
@@ -3272,7 +3345,7 @@ mod tests {
                 ])),
                 "/account/inventory" => Ok(serde_json::json!([])),
                 "/characters?ids=all" => Ok(serde_json::json!([{
-                    "name": "Gunnar",
+                    "name": "Gunnar Ironbrew",
                     "race": "Norn",
                     "gender": "Male",
                     "profession": "Guardian",
@@ -3283,15 +3356,15 @@ mod tests {
                         "inventory": [{"id": 19721, "count": 5}]
                     }]
                 }])),
-                "/characters/Gunnar" => Ok(serde_json::json!({
-                    "name": "Gunnar",
+                "/characters/Gunnar%20Ironbrew" => Ok(serde_json::json!({
+                    "name": "Gunnar Ironbrew",
                     "race": "Norn",
                     "gender": "Male",
                     "profession": "Guardian",
                     "level": 80,
                     "deaths": v
                 })),
-                "/characters/Gunnar/inventory" => Ok(serde_json::json!({
+                "/characters/Gunnar%20Ironbrew/inventory" => Ok(serde_json::json!({
                     "bags": [{
                         "id": 8932,
                         "size": 20,
@@ -3314,6 +3387,24 @@ mod tests {
                     "items": []
                 })),
                 "/account/mounts/types" => Ok(serde_json::json!(["raptor", "skyscale"])),
+                "/account/dyes" => {
+                    if v < 6 {
+                        Ok(serde_json::json!([10]))
+                    } else {
+                        Ok(serde_json::json!([10, 20]))
+                    }
+                }
+                "/colors?ids=all" => Ok(serde_json::json!([
+                    {"id": 10, "name": "Abyss"},
+                    {"id": 20, "name": "Shadow Abyss"}
+                ])),
+                "/account/skins" => {
+                    if v < 6 {
+                        Ok(serde_json::json!([1, 2]))
+                    } else {
+                        Ok(serde_json::json!([1, 2, 3]))
+                    }
+                }
                 "/account/achievements" => Ok(serde_json::json!([
                     {"id": 100, "current": v, "max": 5, "done": false, "bits": []}
                 ])),
@@ -3368,77 +3459,190 @@ mod tests {
         assert_eq!(s4["fractal_level"], 52); // cached value was updated by force_refresh
         assert_eq!(count_req("/account"), 2);
 
-        // 2. Cross-tool cache sharing: search_owned_items populates /characters?ids=all & /account/materials
+        // 2. Wallet: miss -> hit -> force_refresh
+        let w1 = client.get_wallet("api-key-a", &["coin"], false).await.unwrap();
+        assert_eq!(w1[0]["amount"], 300_000);
+        let w2 = client.get_wallet("api-key-a", &["coin"], false).await.unwrap();
+        assert_eq!(w2[0]["amount"], 300_000);
+        assert_eq!(count_req("/account/wallet"), 1);
+        version.store(4, Ordering::SeqCst);
+        let w3 = client.get_wallet("api-key-a", &["coin"], true).await.unwrap();
+        assert_eq!(w3[0]["amount"], 400_000);
+        assert_eq!(count_req("/account/wallet"), 2);
+
+        // 3. Cross-tool cache sharing & force_refresh on search_owned_items / list_characters
         let owned = client
             .search_owned_items("api-key-a", &["19721"], true, false)
             .await
             .unwrap();
-        assert_eq!(owned[0].matches[0].total_count, 335); // bank(30) + mats(300) + char(5)
+        assert_eq!(owned[0].matches[0].total_count, 445); // bank(40) + mats(400) + char(5)
         assert_eq!(count_req("/characters?ids=all"), 1);
         assert_eq!(count_req("/account/materials"), 1);
 
-        // list_characters reuses cached /characters?ids=all
+        // list_characters reuses cached /characters?ids=all; force_refresh re-fetches it
         let chars = client.list_characters("api-key-a", false).await.unwrap();
         assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0]["name"], "Gunnar Ironbrew");
         assert_eq!(count_req("/characters?ids=all"), 1);
+        let _ = client.list_characters("api-key-a", true).await.unwrap();
+        assert_eq!(count_req("/characters?ids=all"), 2);
 
-        // get_character_inventory reuses cached /account/materials and fetches /characters/Gunnar/inventory once
-        let inv1 = client
-            .get_character_inventory("api-key-a", "Gunnar", false, None, None, false)
+        // search_owned_items with force_refresh re-fetches bank/materials/inventory/characters
+        version.store(5, Ordering::SeqCst);
+        let owned_refreshed = client
+            .search_owned_items("api-key-a", &["19721"], true, true)
             .await
             .unwrap();
-        assert_eq!(inv1["bags"][0]["items"][0]["count"], 15);
-        assert_eq!(count_req("/account/materials"), 1);
-        assert_eq!(count_req("/characters/Gunnar/inventory"), 1);
-
-        // Second call hits cache for both endpoints
-        let inv2 = client
-            .get_character_inventory("api-key-a", "Gunnar", false, None, None, false)
-            .await
-            .unwrap();
-        assert_eq!(inv2["bags"][0]["items"][0]["count"], 15);
-        assert_eq!(count_req("/characters/Gunnar/inventory"), 1);
-
-        // force_refresh on get_character_inventory refreshes /tokeninfo only once (not twice for 2 scopes)
-        let token_before = count_req("/tokeninfo");
-        version.store(4, Ordering::SeqCst);
-        let inv3 = client
-            .get_character_inventory("api-key-a", "Gunnar", false, None, None, true)
-            .await
-            .unwrap();
-        assert_eq!(inv3["bags"][0]["items"][0]["count"], 20);
-        assert_eq!(count_req("/tokeninfo"), token_before + 1);
+        assert_eq!(owned_refreshed[0].matches[0].total_count, 555); // bank(50) + mats(500) + char(5)
+        assert_eq!(count_req("/account/bank"), 2);
         assert_eq!(count_req("/account/materials"), 2);
-        assert_eq!(count_req("/characters/Gunnar/inventory"), 2);
+        assert_eq!(count_req("/account/inventory"), 2);
+        assert_eq!(count_req("/characters?ids=all"), 3);
 
-        // 3. Remaining authenticated tools cache on repeat calls and respect force_refresh
-        let _ = client.get_character_details("api-key-a", "Gunnar", false).await.unwrap();
-        let _ = client.get_character_details("api-key-a", "Gunnar", false).await.unwrap();
-        assert_eq!(count_req("/characters/Gunnar"), 1);
+        // 4. Multi-word character inventory & details: cache sharing + single /tokeninfo on force_refresh
+        let inv1 = client
+            .get_character_inventory(
+                "api-key-a",
+                "Gunnar Ironbrew",
+                false,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv1["bags"][0]["items"][0]["count"], 25);
+        assert_eq!(count_req("/account/materials"), 2); // reused from search_owned_items
+        assert_eq!(count_req("/characters/Gunnar%20Ironbrew/inventory"), 1);
 
-        let _ = client.get_wizards_vault("api-key-a", false).await.unwrap();
+        let inv2 = client
+            .get_character_inventory(
+                "api-key-a",
+                "Gunnar Ironbrew",
+                false,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv2["bags"][0]["items"][0]["count"], 25);
+        assert_eq!(count_req("/characters/Gunnar%20Ironbrew/inventory"), 1);
+
+        let token_before = count_req("/tokeninfo");
+        version.store(6, Ordering::SeqCst);
+        let inv3 = client
+            .get_character_inventory(
+                "api-key-a",
+                "Gunnar Ironbrew",
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv3["bags"][0]["items"][0]["count"], 30);
+        assert_eq!(count_req("/tokeninfo"), token_before + 1);
+        assert_eq!(count_req("/account/materials"), 3);
+        assert_eq!(count_req("/characters/Gunnar%20Ironbrew/inventory"), 2);
+
+        let d1 = client
+            .get_character_details("api-key-a", "Gunnar Ironbrew", false)
+            .await
+            .unwrap();
+        assert_eq!(d1["deaths"], 6);
+        let d2 = client
+            .get_character_details("api-key-a", "Gunnar Ironbrew", false)
+            .await
+            .unwrap();
+        assert_eq!(d2["deaths"], 6);
+        assert_eq!(count_req("/characters/Gunnar%20Ironbrew"), 1);
+        version.store(7, Ordering::SeqCst);
+        let d3 = client
+            .get_character_details("api-key-a", "Gunnar Ironbrew", true)
+            .await
+            .unwrap();
+        assert_eq!(d3["deaths"], 7);
+        assert_eq!(count_req("/characters/Gunnar%20Ironbrew"), 2);
+
+        // 5. Wizard's Vault: cache hit + force_refresh on all 3 tracks
+        let v1 = client.get_wizards_vault("api-key-a", false).await.unwrap();
+        assert_eq!(v1["daily"]["meta_progress_current"], 7);
         let _ = client.get_wizards_vault("api-key-a", false).await.unwrap();
         assert_eq!(count_req("/account/wizardsvault/daily"), 1);
         assert_eq!(count_req("/account/wizardsvault/weekly"), 1);
         assert_eq!(count_req("/account/wizardsvault/special"), 1);
+        version.store(8, Ordering::SeqCst);
+        let v2 = client.get_wizards_vault("api-key-a", true).await.unwrap();
+        assert_eq!(v2["daily"]["meta_progress_current"], 8);
+        assert_eq!(count_req("/account/wizardsvault/daily"), 2);
+        assert_eq!(count_req("/account/wizardsvault/weekly"), 2);
+        assert_eq!(count_req("/account/wizardsvault/special"), 2);
 
+        // 6. Trading Post activity: cache hit + force_refresh on buys, sells, and delivery
         let tp1 = client.get_trading_post_activity("api-key-a", false).await.unwrap();
-        assert_eq!(tp1["delivery_box"]["coins_copper"], 20_000);
-        version.store(5, Ordering::SeqCst);
+        assert_eq!(tp1["delivery_box"]["coins_copper"], 40_000);
+        version.store(9, Ordering::SeqCst);
         let tp2 = client.get_trading_post_activity("api-key-a", false).await.unwrap();
-        assert_eq!(tp2["delivery_box"]["coins_copper"], 20_000);
+        assert_eq!(tp2["delivery_box"]["coins_copper"], 40_000);
+        assert_eq!(count_req("/commerce/transactions/current/buys"), 1);
+        assert_eq!(count_req("/commerce/transactions/current/sells"), 1);
         assert_eq!(count_req("/commerce/delivery"), 1);
         let tp3 = client.get_trading_post_activity("api-key-a", true).await.unwrap();
-        assert_eq!(tp3["delivery_box"]["coins_copper"], 25_000);
+        assert_eq!(tp3["delivery_box"]["coins_copper"], 45_000);
+        assert_eq!(count_req("/commerce/transactions/current/buys"), 2);
+        assert_eq!(count_req("/commerce/transactions/current/sells"), 2);
         assert_eq!(count_req("/commerce/delivery"), 2);
 
+        // 7. Unlocks: mounts, dyes (id-list + static defs), and skins — cache hit + force_refresh
         let _ = client.check_unlocks("api-key-a", "mounts", None, false).await.unwrap();
         let _ = client.check_unlocks("api-key-a", "mounts", None, false).await.unwrap();
         assert_eq!(count_req("/account/mounts/types"), 1);
+        let _ = client.check_unlocks("api-key-a", "mounts", None, true).await.unwrap();
+        assert_eq!(count_req("/account/mounts/types"), 2);
 
-        let _ = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
-        let _ = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
+        version.store(5, Ordering::SeqCst);
+        let dyes1 = client
+            .check_unlocks("api-key-a", "dyes", Some("abyss"), false)
+            .await
+            .unwrap();
+        assert_eq!(dyes1["total_unlocked"], 1);
+        version.store(6, Ordering::SeqCst);
+        let dyes2 = client
+            .check_unlocks("api-key-a", "dyes", Some("abyss"), false)
+            .await
+            .unwrap();
+        assert_eq!(dyes2["total_unlocked"], 1);
+        assert_eq!(count_req("/account/dyes"), 1);
+        let dyes3 = client
+            .check_unlocks("api-key-a", "dyes", Some("abyss"), true)
+            .await
+            .unwrap();
+        assert_eq!(dyes3["total_unlocked"], 2);
+        assert_eq!(count_req("/account/dyes"), 2);
+
+        version.store(5, Ordering::SeqCst);
+        let skins1 = client.check_unlocks("api-key-a", "skins", None, false).await.unwrap();
+        assert_eq!(skins1["total_unlocked"], 2);
+        version.store(6, Ordering::SeqCst);
+        let skins2 = client.check_unlocks("api-key-a", "skins", None, false).await.unwrap();
+        assert_eq!(skins2["total_unlocked"], 2);
+        assert_eq!(count_req("/account/skins"), 1);
+        let skins3 = client.check_unlocks("api-key-a", "skins", None, true).await.unwrap();
+        assert_eq!(skins3["total_unlocked"], 3);
+        assert_eq!(count_req("/account/skins"), 2);
+
+        // 8. Achievements: cache hit + force_refresh
+        let a1 = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
+        assert_eq!(a1[0].matches[0]["current"], 6);
+        version.store(7, Ordering::SeqCst);
+        let a2 = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
+        assert_eq!(a2[0].matches[0]["current"], 6);
         assert_eq!(count_req("/account/achievements"), 1);
+        let a3 = client.search_achievements("api-key-a", &["100"], true).await.unwrap();
+        assert_eq!(a3[0].matches[0]["current"], 7);
+        assert_eq!(count_req("/account/achievements"), 2);
     }
 
     #[tokio::test]
@@ -3480,10 +3684,10 @@ mod tests {
         assert!(err.is_err());
         fail_wallet.store(false, Ordering::SeqCst);
 
-        // 2. Alice fetches fresh value (n=2 -> 20_000) and gets cached on repeat
+        // 2. Alice fetches fresh value (n=2 -> 20_000) and gets cached on repeat (including untrimmed whitespace parity)
         let alice1 = client.get_wallet("key-alice", &["coin"], false).await.unwrap();
         assert_eq!(alice1[0]["amount"], 20_000);
-        let alice2 = client.get_wallet("key-alice", &["coin"], false).await.unwrap();
+        let alice2 = client.get_wallet("  key-alice\n", &["coin"], false).await.unwrap();
         assert_eq!(alice2[0]["amount"], 20_000);
         assert_eq!(req_count.load(Ordering::SeqCst), 2);
 
@@ -3492,7 +3696,13 @@ mod tests {
         assert_eq!(bob1[0]["amount"], 30_000);
         assert_eq!(req_count.load(Ordering::SeqCst), 3);
 
-        // Cache key never embeds the raw API key
+        // SHA-256 fingerprint is 64 lowercase hex chars, ignores surrounding whitespace, and never embeds raw key
+        let fp = short_key_fingerprint("key-alice");
+        assert_eq!(fp.len(), 64);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(fp, short_key_fingerprint("  key-alice\n"));
+        assert_ne!(fp, short_key_fingerprint("key-bob"));
+
         let alice_cache_key = account_cache_key("key-alice", "/account/wallet");
         assert!(!alice_cache_key.contains("key-alice"));
         assert!(alice_cache_key.ends_with(":/account/wallet"));
@@ -3510,5 +3720,99 @@ mod tests {
         let alice3 = client.get_wallet("key-alice", &["coin"], false).await.unwrap();
         assert_eq!(alice3[0]["amount"], 40_000);
         assert_eq!(req_count.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn test_account_cache_degrades_gracefully_on_sqlite_read_and_write_errors() {
+        // Uninitialized SQLite pool (no kv_cache table) causes both read and write cache errors.
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let broken_cache = CacheStore::from_pool(pool);
+        let client = Gw2Client::with_mock_responder(broken_cache, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-1",
+                "name": "test",
+                "permissions": ["account"]
+            })),
+            "/account" => Ok(serde_json::json!({
+                "id": "acct-1",
+                "name": "Commander.1234",
+                "age": 3600,
+                "fractal_level": 100
+            })),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        let summary = client.get_account_summary("api-key-a", false).await.unwrap();
+        assert_eq!(summary["account_name"], "Commander.1234");
+        assert_eq!(summary["fractal_level"], 100);
+    }
+
+    #[tokio::test]
+    async fn test_revoked_permission_rejected_even_with_warm_account_cache() {
+        let has_wallet_scope = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scope_clone = has_wallet_scope.clone();
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache.clone(), move |path| match path {
+            "/tokeninfo" => {
+                let perms = if scope_clone.load(Ordering::SeqCst) {
+                    vec!["account", "wallet"]
+                } else {
+                    vec!["account"]
+                };
+                Ok(serde_json::json!({
+                    "id": "tok-1",
+                    "name": "test",
+                    "permissions": perms
+                }))
+            }
+            "/currencies?ids=all" => Ok(serde_json::json!([
+                {"id": 1, "name": "Coin", "description": ""}
+            ])),
+            "/account/wallet" => Ok(serde_json::json!([{"id": 1, "value": 50_000}])),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        // Warm both /tokeninfo and /account/wallet caches
+        let w = client.get_wallet("api-key-a", &["coin"], false).await.unwrap();
+        assert_eq!(w[0]["amount"], 50_000);
+
+        // Revoke wallet scope on ArenaNet
+        has_wallet_scope.store(false, Ordering::SeqCst);
+
+        // 1. force_refresh rejects before reading warm /account/wallet cache
+        let err = client
+            .get_wallet("api-key-a", &["coin"], true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::MissingPermission(ref s) if s == "wallet"));
+
+        // 2. Once /tokeninfo expires (120s), normal call also rejects despite warm /account/wallet cache
+        let key_tag = short_key_fingerprint("api-key-a");
+        cache
+            .set_json(
+                "tokeninfo",
+                &key_tag,
+                &TokenInfo {
+                    id: "tok-1".into(),
+                    name: "test".into(),
+                    permissions: vec!["account".into(), "wallet".into()],
+                },
+                -1,
+            )
+            .await
+            .unwrap();
+        let err2 = client
+            .get_wallet("api-key-a", &["coin"], false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, CoreError::MissingPermission(ref s) if s == "wallet"));
     }
 }
