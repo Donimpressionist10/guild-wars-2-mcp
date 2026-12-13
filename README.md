@@ -15,7 +15,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
   - **Account & Progression** *(requires GW2 API key; all tools cache authenticated responses locally for 150s and accept an optional `force_refresh: true` parameter to bypass the cache)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
-    - `search_owned_items` — batch-search bank, material storage, shared inventory, and character bags for one or more item names or IDs (`queries`) in a single call.
+    - `search_owned_items` — batch-search bank, material storage, shared inventory, and character bags for one or more item names or IDs (`queries`) in a single call, with an optional `locations` filter (`bank`, `materials`, `shared`, `characters`, `character:<name>`).
     - `list_characters` — list characters with profession, race, level, playtime, and crafting disciplines.
     - `get_character_details` — equipped gear, upgrades, infusions, selected stats, and crafting levels.
     - `get_character_inventory` — inspect all bags and items carried by a character with bag types, item flags/binding/descriptions, material storage deposit status, vendor values, and live Trading Post prices.
