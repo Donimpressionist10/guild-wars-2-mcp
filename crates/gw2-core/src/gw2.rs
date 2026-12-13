@@ -275,16 +275,109 @@ pub struct CharacterCrafting {
     pub active: bool,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterEquipment {
     pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub slot: String,
     #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub upgrades: Vec<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub infusions: Vec<u64>,
     #[serde(default)]
     pub stats: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterEquipmentTab {
+    pub tab: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_active: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub equipment: Vec<CharacterEquipment>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildSpecialization {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub traits: Vec<Option<u64>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildSkills {
+    #[serde(default)]
+    pub heal: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub utilities: Vec<Option<u64>>,
+    #[serde(default)]
+    pub elite: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CharacterBuild {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub profession: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub specializations: Vec<Option<BuildSpecialization>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub skills: BuildSkills,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub legends: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterBuildTab {
+    pub tab: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_active: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub build: CharacterBuild,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecializationDef {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub profession: String,
+    #[serde(default)]
+    pub elite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedIdDef {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountLegendaryArmoryEntry {
+    pub id: u64,
+    #[serde(default)]
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegendaryArmoryDef {
+    pub id: u64,
+    #[serde(default)]
+    pub max_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -774,6 +867,78 @@ impl Gw2Client {
                     }
                     for d in fetched {
                         map.insert(d.id, d);
+                    }
+                }
+                Err(CoreError::ApiError { status: 404, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(map)
+    }
+
+    async fn get_named_defs_by_ids(
+        &self,
+        cache_namespace: &str,
+        endpoint: &str,
+        ids: &[u64],
+    ) -> Result<HashMap<u64, String>> {
+        let mut seen = HashSet::new();
+        let unique: Vec<u64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let keys: Vec<String> = unique.iter().map(u64::to_string).collect();
+        let mut map: HashMap<u64, String> = match self
+            .cache
+            .get_json_many::<NamedIdDef>(cache_namespace, &keys)
+            .await
+        {
+            Ok(cached) => cached.into_values().map(|d| (d.id, d.name)).collect(),
+            Err(err) => {
+                tracing::warn!(
+                    endpoint,
+                    error = %err,
+                    "Failed to batch-read definitions from SQLite cache; fetching live"
+                );
+                HashMap::new()
+            }
+        };
+
+        let missing: Vec<u64> = unique
+            .into_iter()
+            .filter(|id| !map.contains_key(id))
+            .collect();
+
+        for chunk in missing.chunks(200) {
+            let ids_param = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            match self
+                .get_json::<Vec<NamedIdDef>>(&format!("{endpoint}?ids={ids_param}"), None)
+                .await
+            {
+                Ok(fetched) => {
+                    let cache_entries: Vec<(String, &NamedIdDef)> = fetched
+                        .iter()
+                        .map(|d| (d.id.to_string(), d))
+                        .collect();
+                    if let Err(err) = self
+                        .cache
+                        .set_json_many(cache_namespace, &cache_entries, STATIC_DEF_TTL_SECS * 7)
+                        .await
+                    {
+                        tracing::warn!(
+                            endpoint,
+                            error = %err,
+                            "Failed to batch-write definitions to SQLite cache"
+                        );
+                    }
+                    for d in fetched {
+                        map.insert(d.id, d.name);
                     }
                 }
                 Err(CoreError::ApiError { status: 404, .. }) => {}
@@ -1408,14 +1573,116 @@ impl Gw2Client {
         &self,
         api_key: &str,
         character_name: &str,
+        include_tabs: bool,
         force_refresh: bool,
     ) -> Result<serde_json::Value> {
-        self.ensure_permissions(api_key, &["characters"], force_refresh)
+        let trimmed_name = character_name.trim();
+        if trimmed_name.is_empty() || trimmed_name == "." || trimmed_name == ".." {
+            return Err(CoreError::Other(
+                "character_name must not be empty or a dot path segment.".to_string(),
+            ));
+        }
+
+        let token = self
+            .ensure_permissions(api_key, &["characters"], force_refresh)
             .await?;
-        let encoded = encode_path_segment(character_name);
-        let ch: CharacterFull = self
-            .get_account_json(&format!("/characters/{encoded}"), api_key, force_refresh)
-            .await?;
+        let encoded = encode_path_segment(trimmed_name);
+
+        let has_builds_scope = token.permissions.iter().any(|p| p == "builds");
+        let has_inventories_scope = token.permissions.iter().any(|p| p == "inventories");
+        let fetch_equipment_tabs = include_tabs && (has_builds_scope || has_inventories_scope);
+        let fetch_build_tabs = include_tabs && has_builds_scope;
+
+        let char_path = format!("/characters/{encoded}");
+        let eq_path = format!("/characters/{encoded}/equipmenttabs?tabs=all");
+        let build_path = format!("/characters/{encoded}/buildtabs?tabs=all");
+
+        let ch_fut = self.get_account_json::<CharacterFull>(&char_path, api_key, force_refresh);
+        let eq_fut = async {
+            if fetch_equipment_tabs {
+                Some(
+                    self.get_account_json::<Vec<CharacterEquipmentTab>>(
+                        &eq_path,
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+        let build_fut = async {
+            if fetch_build_tabs {
+                Some(
+                    self.get_account_json::<Vec<CharacterBuildTab>>(
+                        &build_path,
+                        api_key,
+                        force_refresh,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+
+        let (ch_res, eq_res_opt, build_res_opt) = tokio::join!(ch_fut, eq_fut, build_fut);
+        let ch = ch_res?;
+
+        let mut equipment_tabs_raw: Option<Vec<CharacterEquipmentTab>> = None;
+        let mut build_tabs_raw: Option<Vec<CharacterBuildTab>> = None;
+        let mut tabs_note: Option<String> = None;
+        let mut equipment_tabs_note: Option<String> = None;
+        let mut build_tabs_note: Option<String> = None;
+
+        if include_tabs {
+            if let Some(eq_res) = eq_res_opt {
+                match eq_res {
+                    Ok(mut tabs) => {
+                        tabs.sort_by_key(|t| t.tab);
+                        equipment_tabs_raw = Some(tabs);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            character = trimmed_name,
+                            error = %err,
+                            "Failed to fetch character equipment tabs"
+                        );
+                        equipment_tabs_note =
+                            Some(format!("Could not load equipment tabs: {err}"));
+                    }
+                }
+            }
+            if let Some(build_res) = build_res_opt {
+                match build_res {
+                    Ok(mut tabs) => {
+                        tabs.sort_by_key(|t| t.tab);
+                        build_tabs_raw = Some(tabs);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            character = trimmed_name,
+                            error = %err,
+                            "Failed to fetch character build tabs"
+                        );
+                        build_tabs_note = Some(format!("Could not load build tabs: {err}"));
+                    }
+                }
+            }
+
+            if !fetch_equipment_tabs && !fetch_build_tabs {
+                tabs_note = Some(
+                    "API key is missing the 'builds' (or 'inventories' for equipment_tabs) permission required to fetch equipment_tabs and build_tabs."
+                        .to_string(),
+                );
+            } else if !fetch_build_tabs {
+                build_tabs_note = Some(
+                    "API key is missing the 'builds' permission required to fetch build_tabs."
+                        .to_string(),
+                );
+            }
+        }
 
         let mut item_ids: Vec<u64> = Vec::new();
         for eq in &ch.equipment {
@@ -1423,46 +1690,90 @@ impl Gw2Client {
             item_ids.extend(&eq.upgrades);
             item_ids.extend(&eq.infusions);
         }
-        let items_map = self.get_items_by_ids(&item_ids).await?;
+        if let Some(ref tabs) = equipment_tabs_raw {
+            for tab in tabs {
+                for eq in &tab.equipment {
+                    item_ids.push(eq.id);
+                    item_ids.extend(&eq.upgrades);
+                    item_ids.extend(&eq.infusions);
+                }
+            }
+        }
+
+        let mut trait_ids: Vec<u64> = Vec::new();
+        let mut skill_ids: Vec<u64> = Vec::new();
+        let mut need_spec_defs = false;
+        if let Some(ref tabs) = build_tabs_raw {
+            for tab in tabs {
+                for spec in tab.build.specializations.iter().flatten() {
+                    if spec.id.is_some() {
+                        need_spec_defs = true;
+                    }
+                    trait_ids.extend(spec.traits.iter().flatten().copied());
+                }
+                if let Some(id) = tab.build.skills.heal {
+                    skill_ids.push(id);
+                }
+                skill_ids.extend(tab.build.skills.utilities.iter().flatten().copied());
+                if let Some(id) = tab.build.skills.elite {
+                    skill_ids.push(id);
+                }
+            }
+        }
+
+        let items_fut = self.get_items_by_ids(&item_ids);
+        let specs_fut = async {
+            if need_spec_defs {
+                self.get_cached_static_json::<Vec<SpecializationDef>>(
+                    "specializations_all",
+                    "/specializations?ids=all",
+                    STATIC_DEF_TTL_SECS,
+                    false,
+                )
+                .await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let traits_fut = self.get_named_defs_by_ids("trait_def", "/traits", &trait_ids);
+        let skills_fut = self.get_named_defs_by_ids("skill_def", "/skills", &skill_ids);
+
+        let (items_res, specs_res, traits_res, skills_res) =
+            tokio::join!(items_fut, specs_fut, traits_fut, skills_fut);
+        let items_map = items_res?;
+        let mut build_def_errors: Vec<String> = Vec::new();
+        let specs_map: HashMap<u64, SpecializationDef> = match specs_res {
+            Ok(defs) => defs.into_iter().map(|s| (s.id, s)).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /specializations?ids=all");
+                build_def_errors.push(format!("specializations: {err}"));
+                HashMap::new()
+            }
+        };
+        let traits_map: HashMap<u64, String> = match traits_res {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch trait names for build tabs");
+                build_def_errors.push(format!("traits: {err}"));
+                HashMap::new()
+            }
+        };
+        let skills_map: HashMap<u64, String> = match skills_res {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch skill names for build tabs");
+                build_def_errors.push(format!("skills: {err}"));
+                HashMap::new()
+            }
+        };
 
         let equipment: Vec<serde_json::Value> = ch
             .equipment
             .iter()
-            .map(|eq| {
-                let item = items_map.get(&eq.id);
-                let upgrades: Vec<String> = eq
-                    .upgrades
-                    .iter()
-                    .map(|id| {
-                        items_map
-                            .get(id)
-                            .map(|i| i.name.clone())
-                            .unwrap_or_else(|| format!("#{id}"))
-                    })
-                    .collect();
-                let infusions: Vec<String> = eq
-                    .infusions
-                    .iter()
-                    .map(|id| {
-                        items_map
-                            .get(id)
-                            .map(|i| i.name.clone())
-                            .unwrap_or_else(|| format!("#{id}"))
-                    })
-                    .collect();
-                serde_json::json!({
-                    "slot": eq.slot,
-                    "item_id": eq.id,
-                    "name": item.map(|i| i.name.as_str()).unwrap_or("Unknown"),
-                    "rarity": item.map(|i| i.rarity.as_str()).unwrap_or(""),
-                    "upgrades": upgrades,
-                    "infusions": infusions,
-                    "selected_stats": eq.stats,
-                })
-            })
+            .map(|eq| format_character_equipment_entry(eq, &items_map))
             .collect();
 
-        Ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "name": ch.name,
             "race": ch.race,
             "profession": ch.profession,
@@ -1472,7 +1783,140 @@ impl Gw2Client {
             "deaths": ch.deaths,
             "crafting": ch.crafting,
             "equipment": equipment,
-        }))
+        });
+
+        if include_tabs {
+            if let Some(tabs) = equipment_tabs_raw {
+                let formatted_tabs: Vec<serde_json::Value> = tabs
+                    .iter()
+                    .map(|tab| {
+                        let tab_equipment: Vec<serde_json::Value> = tab
+                            .equipment
+                            .iter()
+                            .map(|eq| format_character_equipment_entry(eq, &items_map))
+                            .collect();
+                        serde_json::json!({
+                            "tab": tab.tab,
+                            "name": tab.name,
+                            "is_active": tab.is_active,
+                            "equipment": tab_equipment,
+                        })
+                    })
+                    .collect();
+                payload["equipment_tabs"] = serde_json::Value::Array(formatted_tabs);
+            }
+            if let Some(tabs) = build_tabs_raw {
+                let formatted_builds: Vec<serde_json::Value> = tabs
+                    .iter()
+                    .map(|tab| {
+                        let mut elite_spec: Option<String> = None;
+                        let specs: Vec<serde_json::Value> = tab
+                            .build
+                            .specializations
+                            .iter()
+                            .flatten()
+                            .filter_map(|spec| {
+                                let spec_id = spec.id?;
+                                let def = specs_map.get(&spec_id);
+                                let spec_name = def
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| format!("#{spec_id}"));
+                                let is_elite = def.map(|d| d.elite).unwrap_or(false);
+                                if is_elite {
+                                    elite_spec = Some(spec_name.clone());
+                                }
+                                let traits: Vec<String> = spec
+                                    .traits
+                                    .iter()
+                                    .flatten()
+                                    .map(|tid| {
+                                        traits_map
+                                            .get(tid)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("#{tid}"))
+                                    })
+                                    .collect();
+                                Some(serde_json::json!({
+                                    "id": spec_id,
+                                    "name": spec_name,
+                                    "elite": is_elite,
+                                    "traits": traits,
+                                }))
+                            })
+                            .collect();
+
+                        let resolve_skill = |id: Option<u64>| -> Option<String> {
+                            id.map(|sid| {
+                                skills_map
+                                    .get(&sid)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("#{sid}"))
+                            })
+                        };
+                        let utilities: Vec<String> = tab
+                            .build
+                            .skills
+                            .utilities
+                            .iter()
+                            .flatten()
+                            .map(|sid| {
+                                skills_map
+                                    .get(sid)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("#{sid}"))
+                            })
+                            .collect();
+
+                        let mut obj = serde_json::json!({
+                            "tab": tab.tab,
+                            "is_active": tab.is_active,
+                            "name": tab.build.name,
+                            "profession": if tab.build.profession.is_empty() {
+                                ch.profession.as_str()
+                            } else {
+                                tab.build.profession.as_str()
+                            },
+                            "elite_specialization": elite_spec,
+                            "specializations": specs,
+                            "skills": {
+                                "heal": resolve_skill(tab.build.skills.heal),
+                                "utilities": utilities,
+                                "elite": resolve_skill(tab.build.skills.elite),
+                            },
+                        });
+                        let legends: Vec<&str> = tab
+                            .build
+                            .legends
+                            .iter()
+                            .flatten()
+                            .map(String::as_str)
+                            .collect();
+                        if !legends.is_empty() {
+                            obj["legends"] = serde_json::json!(legends);
+                        }
+                        obj
+                    })
+                    .collect();
+                payload["build_tabs"] = serde_json::Value::Array(formatted_builds);
+            }
+            if let Some(note) = tabs_note {
+                payload["tabs_note"] = serde_json::Value::String(note);
+            }
+            if let Some(note) = equipment_tabs_note {
+                payload["equipment_tabs_note"] = serde_json::Value::String(note);
+            }
+            if let Some(note) = build_tabs_note {
+                payload["build_tabs_note"] = serde_json::Value::String(note);
+            }
+            if !build_def_errors.is_empty() {
+                payload["build_defs_note"] = serde_json::Value::String(format!(
+                    "Some build names fell back to numeric IDs ({})",
+                    build_def_errors.join("; ")
+                ));
+            }
+        }
+
+        Ok(payload)
     }
 
     /// Inspect every bag and item carried by a specific GW2 character, enriched with item
@@ -2829,6 +3273,267 @@ impl Gw2Client {
 
         Ok(payload)
     }
+
+    /// Get all legendary items unlocked in the account's Legendary Armory with copy counts,
+    /// max counts, and resolved item types/subtypes.
+    pub async fn get_legendary_armory(
+        &self,
+        api_key: &str,
+        category: Option<&str>,
+        query: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value> {
+        self.ensure_permissions(api_key, &["inventories", "unlocks"], force_refresh)
+            .await?;
+
+        let (armory_res, defs_res) = tokio::join!(
+            self.get_account_json::<Vec<AccountLegendaryArmoryEntry>>(
+                "/account/legendaryarmory",
+                api_key,
+                force_refresh,
+            ),
+            self.get_cached_static_json::<Vec<LegendaryArmoryDef>>(
+                "legendaryarmory_all",
+                "/legendaryarmory?ids=all",
+                STATIC_DEF_TTL_SECS,
+                false,
+            ),
+        );
+
+        let armory_entries = armory_res?;
+        let mut definitions_note: Option<String> = None;
+        let max_count_map: HashMap<u64, u32> = match defs_res {
+            Ok(defs) => defs.into_iter().map(|d| (d.id, d.max_count)).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to fetch /legendaryarmory?ids=all");
+                definitions_note = Some(format!(
+                    "Could not load Legendary Armory max_count limits: {err}"
+                ));
+                HashMap::new()
+            }
+        };
+
+        let item_ids: Vec<u64> = armory_entries.iter().map(|e| e.id).collect();
+        let items_map = self.get_items_by_ids(&item_ids).await?;
+
+        let category_needle = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_category_token);
+        let query_filter = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let query_id: Option<u64> = query_filter.as_deref().and_then(|q| q.parse::<u64>().ok());
+
+        let mut total_copies: u64 = 0;
+        let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+        let mut rows: Vec<(String, String, String, u64, serde_json::Value)> = Vec::new();
+
+        for entry in &armory_entries {
+            total_copies += u64::from(entry.count);
+            let item = items_map.get(&entry.id);
+            let name = item
+                .map(|i| i.name.as_str())
+                .unwrap_or("Unknown");
+            let item_type = item
+                .map(|i| i.item_type.as_str())
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Unknown");
+            let subtype = item.and_then(item_subtype);
+            let weight_class = item.and_then(item_weight_class);
+
+            *by_type.entry(item_type.to_string()).or_insert(0) += 1;
+
+            if let Some(ref needle) = category_needle
+                && !legendary_armory_category_matches(item_type, subtype, weight_class, needle)
+            {
+                continue;
+            }
+
+            if let Some(ref qf) = query_filter {
+                let matches = name.to_lowercase().contains(qf)
+                    || item_type.to_lowercase().contains(qf)
+                    || subtype.map(|s| s.to_lowercase().contains(qf)).unwrap_or(false)
+                    || weight_class
+                        .map(|w| w.to_lowercase().contains(qf))
+                        .unwrap_or(false)
+                    || query_id == Some(entry.id);
+                if !matches {
+                    continue;
+                }
+            }
+
+            let max_count = max_count_map.get(&entry.id).copied();
+            let fully_maxed = max_count.map(|max| max > 0 && entry.count >= max);
+
+            let mut item_json = serde_json::json!({
+                "item_id": entry.id,
+                "name": name,
+                "type": item_type,
+                "subtype": subtype,
+                "count": entry.count,
+                "max_count": max_count,
+                "fully_maxed": fully_maxed,
+            });
+            if let Some(wc) = weight_class {
+                item_json["weight_class"] = serde_json::Value::String(wc.to_string());
+            }
+
+            rows.push((
+                item_type.to_string(),
+                subtype.unwrap_or_default().to_string(),
+                name.to_string(),
+                entry.id,
+                item_json,
+            ));
+        }
+
+        rows.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let items: Vec<serde_json::Value> = rows.into_iter().map(|r| r.4).collect();
+
+        let mut payload = serde_json::json!({
+            "summary": {
+                "total_unlocked_items": armory_entries.len(),
+                "total_copies": total_copies,
+                "matched_items": items.len(),
+                "by_type": by_type,
+            },
+            "items": items,
+        });
+        if let Some(note) = definitions_note {
+            payload["definitions_note"] = serde_json::Value::String(note);
+        }
+
+        Ok(payload)
+    }
+}
+
+fn item_subtype(item: &ItemInfo) -> Option<&str> {
+    item.details
+        .as_ref()
+        .and_then(|d| d.get("type"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn item_weight_class(item: &ItemInfo) -> Option<&str> {
+    item.details
+        .as_ref()
+        .and_then(|d| d.get("weight_class"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_character_equipment_entry(
+    eq: &CharacterEquipment,
+    items_map: &HashMap<u64, ItemInfo>,
+) -> serde_json::Value {
+    let item = items_map.get(&eq.id);
+    let upgrades: Vec<String> = eq
+        .upgrades
+        .iter()
+        .map(|id| {
+            items_map
+                .get(id)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| format!("#{id}"))
+        })
+        .collect();
+    let infusions: Vec<String> = eq
+        .infusions
+        .iter()
+        .map(|id| {
+            items_map
+                .get(id)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| format!("#{id}"))
+        })
+        .collect();
+    let mut entry = serde_json::json!({
+        "slot": eq.slot,
+        "item_id": eq.id,
+        "name": item.map(|i| i.name.as_str()).unwrap_or("Unknown"),
+        "type": item.map(|i| i.item_type.as_str()).unwrap_or(""),
+        "subtype": item.and_then(item_subtype),
+        "rarity": item.map(|i| i.rarity.as_str()).unwrap_or(""),
+        "upgrades": upgrades,
+        "infusions": infusions,
+        "selected_stats": eq.stats,
+    });
+    if let Some(ref loc) = eq.location {
+        entry["location"] = serde_json::Value::String(loc.clone());
+    }
+    entry
+}
+
+fn normalize_category_token(raw: &str) -> String {
+    let mut norm: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    // Normalize common plurals and aliases used in GW2 Legendary Armory queries.
+    if norm.ends_with('s') && norm.len() > 3 && !norm.ends_with("ss") {
+        // Keep exact subtypes like "focus" and plural armor slots untouched.
+        if norm != "focus"
+            && norm != "leggings"
+            && norm != "shoulders"
+            && norm != "boots"
+            && norm != "gloves"
+        {
+            norm.pop();
+        }
+    }
+    match norm.as_str() {
+        "backpack" | "backpiece" | "backitem" => "back".to_string(),
+        "upgrade" | "upgradecomponent" => "upgradecomponent".to_string(),
+        "accessories" | "accessorie" => "accessory".to_string(),
+        "stave" | "staff" => "staff".to_string(),
+        "torche" | "torch" => "torch".to_string(),
+        "foci" | "focuse" | "focus" => "focus".to_string(),
+        "spear" => "harpoon".to_string(),
+        "harpoongun" => "speargun".to_string(),
+        "helmet" => "helm".to_string(),
+        "chest" => "coat".to_string(),
+        "pant" | "legging" => "leggings".to_string(),
+        "boot" => "boots".to_string(),
+        "glove" => "gloves".to_string(),
+        "shoulder" => "shoulders".to_string(),
+        "aquabreather" | "breather" => "helmaquatic".to_string(),
+        _ => norm,
+    }
+}
+
+fn legendary_armory_category_matches(
+    item_type: &str,
+    subtype: Option<&str>,
+    weight_class: Option<&str>,
+    needle: &str,
+) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if normalize_category_token(item_type) == needle {
+        return true;
+    }
+    if let Some(st) = subtype
+        && normalize_category_token(st) == needle
+    {
+        return true;
+    }
+    if let Some(wc) = weight_class
+        && normalize_category_token(wc) == needle
+    {
+        return true;
+    }
+    false
 }
 
 fn secs_until_next_utc_midnight(now: DateTime<Utc>) -> i64 {
@@ -5013,19 +5718,19 @@ mod tests {
         assert_eq!(count_req("/characters/Gunnar%20Ironbrew/inventory"), 2);
 
         let d1 = client
-            .get_character_details("api-key-a", "Gunnar Ironbrew", false)
+            .get_character_details("api-key-a", "Gunnar Ironbrew", false, false)
             .await
             .unwrap();
         assert_eq!(d1["deaths"], 6);
         let d2 = client
-            .get_character_details("api-key-a", "Gunnar Ironbrew", false)
+            .get_character_details("api-key-a", "Gunnar Ironbrew", false, false)
             .await
             .unwrap();
         assert_eq!(d2["deaths"], 6);
         assert_eq!(count_req("/characters/Gunnar%20Ironbrew"), 1);
         version.store(7, Ordering::SeqCst);
         let d3 = client
-            .get_character_details("api-key-a", "Gunnar Ironbrew", true)
+            .get_character_details("api-key-a", "Gunnar Ironbrew", false, true)
             .await
             .unwrap();
         assert_eq!(d3["deaths"], 7);
@@ -6634,5 +7339,513 @@ mod tests {
                 .iter()
                 .any(|p| p.starts_with("/characters"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_legendary_armory_filters_caching_and_fallback() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-armory",
+                    "name": "armory-key",
+                    "permissions": ["account", "inventories", "unlocks"]
+                })),
+                "/account/legendaryarmory" => Ok(serde_json::json!([
+                    {"id": 30699, "count": 1},
+                    {"id": 84578, "count": 1},
+                    {"id": 91536, "count": 6},
+                    {"id": 101582, "count": 1}
+                ])),
+                "/legendaryarmory?ids=all" => Ok(serde_json::json!([
+                    {"id": 30699, "max_count": 4},
+                    {"id": 84578, "max_count": 1},
+                    {"id": 91536, "max_count": 7},
+                    {"id": 101582, "max_count": 1}
+                ])),
+                p if p.starts_with("/items?ids=") => Ok(serde_json::json!([
+                    {
+                        "id": 30699,
+                        "name": "Bolt",
+                        "type": "Weapon",
+                        "rarity": "Legendary",
+                        "level": 80,
+                        "details": {"type": "Sword"}
+                    },
+                    {
+                        "id": 84578,
+                        "name": "Triumphant Hero's Brigandine",
+                        "type": "Armor",
+                        "rarity": "Legendary",
+                        "level": 80,
+                        "details": {"type": "Coat", "weight_class": "Medium"}
+                    },
+                    {
+                        "id": 91536,
+                        "name": "Legendary Rune",
+                        "type": "UpgradeComponent",
+                        "rarity": "Legendary",
+                        "level": 80,
+                        "details": {"type": "Rune"}
+                    },
+                    {
+                        "id": 101582,
+                        "name": "Legendary Relic",
+                        "type": "Relic",
+                        "rarity": "Legendary",
+                        "level": 80
+                    }
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let count_req = |target: &str| {
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == target)
+                .count()
+        };
+
+        // 1. Unfiltered returns all 4 items with summary totals & max_count
+        let all = client
+            .get_legendary_armory("armory-key", None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(all["summary"]["total_unlocked_items"], 4);
+        assert_eq!(all["summary"]["total_copies"], 9);
+        assert_eq!(all["summary"]["matched_items"], 4);
+        assert_eq!(all["summary"]["by_type"]["Weapon"], 1);
+        assert_eq!(all["summary"]["by_type"]["Armor"], 1);
+        assert_eq!(all["summary"]["by_type"]["UpgradeComponent"], 1);
+        assert_eq!(all["summary"]["by_type"]["Relic"], 1);
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        // Sorted by type: Armor, Relic, UpgradeComponent, Weapon
+        assert_eq!(items[0]["name"], "Triumphant Hero's Brigandine");
+        assert_eq!(items[0]["weight_class"], "Medium");
+        assert_eq!(items[0]["fully_maxed"], true);
+        assert_eq!(items[3]["name"], "Bolt");
+        assert_eq!(items[3]["subtype"], "Sword");
+        assert_eq!(items[3]["count"], 1);
+        assert_eq!(items[3]["max_count"], 4);
+        assert_eq!(items[3]["fully_maxed"], false);
+        assert_eq!(count_req("/account/legendaryarmory"), 1);
+
+        // 2. Category alias filtering ("weapons", "runes", "medium") uses cached account snapshot
+        let weapons = client
+            .get_legendary_armory("armory-key", Some("weapons"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(weapons["summary"]["matched_items"], 1);
+        assert_eq!(weapons["summary"]["total_unlocked_items"], 4);
+        assert_eq!(weapons["items"][0]["name"], "Bolt");
+        assert_eq!(count_req("/account/legendaryarmory"), 1);
+
+        let runes = client
+            .get_legendary_armory("armory-key", Some("runes"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(runes["summary"]["matched_items"], 1);
+        assert_eq!(runes["items"][0]["name"], "Legendary Rune");
+
+        let by_query = client
+            .get_legendary_armory("armory-key", None, Some("30699"), false)
+            .await
+            .unwrap();
+        assert_eq!(by_query["summary"]["matched_items"], 1);
+        assert_eq!(by_query["items"][0]["name"], "Bolt");
+
+        // 3. force_refresh re-fetches /account/legendaryarmory
+        let _ = client
+            .get_legendary_armory("armory-key", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(count_req("/account/legendaryarmory"), 2);
+
+        // 4. Static /legendaryarmory?ids=all failure degrades gracefully on fresh cache
+        let cache2 = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client2 = Gw2Client::with_mock_responder(cache2, move |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-armory-2",
+                "name": "armory-key-2",
+                "permissions": ["inventories", "unlocks"]
+            })),
+            "/account/legendaryarmory" => Ok(serde_json::json!([{"id": 30699, "count": 2}])),
+            "/legendaryarmory?ids=all" => Err(CoreError::ApiError {
+                status: 503,
+                message: "upstream unavailable".into(),
+            }),
+            p if p.starts_with("/items?ids=") => Ok(serde_json::json!([{
+                "id": 30699,
+                "name": "Bolt",
+                "type": "Weapon",
+                "rarity": "Legendary",
+                "level": 80,
+                "details": {"type": "Sword"}
+            }])),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+        let fallback = client2
+            .get_legendary_armory("armory-key-2", None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(fallback["items"][0]["count"], 2);
+        assert!(fallback["items"][0]["max_count"].is_null());
+        assert!(fallback["definitions_note"].as_str().unwrap().contains("max_count"));
+    }
+
+    #[tokio::test]
+    async fn test_get_legendary_armory_permissions() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-no-unlocks",
+                "name": "inv-only",
+                "permissions": ["account", "inventories"]
+            })),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        let err = client
+            .get_legendary_armory("inv-only", None, None, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::MissingPermission(ref s) if s == "unlocks"));
+    }
+
+    #[tokio::test]
+    async fn test_get_character_details_with_equipment_and_build_tabs() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-tabs",
+                    "name": "full-key",
+                    "permissions": ["account", "characters", "builds"]
+                })),
+                "/characters/Gunnar%20Ironbrew" => Ok(serde_json::json!({
+                    "name": "Gunnar Ironbrew",
+                    "race": "Norn",
+                    "gender": "Male",
+                    "profession": "Engineer",
+                    "level": 80,
+                    "age": 3600,
+                    "created": "2026-06-08T10:08:00Z",
+                    "deaths": 10,
+                    "crafting": [],
+                    "equipment": [
+                        {"id": 30699, "slot": "WeaponA1", "location": "EquippedFromLegendaryArmory", "upgrades": [24615]}
+                    ]
+                })),
+                "/characters/Gunnar%20Ironbrew/equipmenttabs?tabs=all" => Ok(serde_json::json!([
+                    {
+                        "tab": 2,
+                        "name": "Heal Mech",
+                        "is_active": false,
+                        "equipment": [
+                            {"id": 46767, "slot": "WeaponA1", "location": "Armory"}
+                        ]
+                    },
+                    {
+                        "tab": 1,
+                        "name": "Power Holo",
+                        "is_active": true,
+                        "equipment": [
+                            {"id": 30699, "slot": "WeaponA1", "location": "EquippedFromLegendaryArmory", "upgrades": [24615]}
+                        ]
+                    }
+                ])),
+                "/characters/Gunnar%20Ironbrew/buildtabs?tabs=all" => Ok(serde_json::json!([
+                    {
+                        "tab": 1,
+                        "is_active": true,
+                        "build": {
+                            "name": "Power Holo",
+                            "profession": "Engineer",
+                            "specializations": [
+                                {"id": 6, "traits": [1882, null, 1947]},
+                                {"id": 57, "traits": [2106, 2115, 2137]},
+                                {"id": null, "traits": [null, null, null]}
+                            ],
+                            "skills": {
+                                "heal": 5857,
+                                "utilities": [5818, null, 5821],
+                                "elite": 30800
+                            }
+                        }
+                    }
+                ])),
+                "/specializations?ids=all" => Ok(serde_json::json!([
+                    {"id": 6, "name": "Explosives", "profession": "Engineer", "elite": false},
+                    {"id": 57, "name": "Holosmith", "profession": "Engineer", "elite": true}
+                ])),
+                p if p.starts_with("/traits?ids=") => Ok(serde_json::json!([
+                    {"id": 1882, "name": "Glass Cannon"},
+                    {"id": 1947, "name": "Big Boomer"},
+                    {"id": 2106, "name": "Solar Focusing Lens"},
+                    {"id": 2115, "name": "Crystal Configuration: Eclipse"},
+                    {"id": 2137, "name": "Photonic Blasting Module"}
+                ])),
+                p if p.starts_with("/skills?ids=") => Ok(serde_json::json!([
+                    {"id": 5857, "name": "Healing Turret"},
+                    {"id": 5818, "name": "Rifle Turret"},
+                    {"id": 5821, "name": "Throw Mine"},
+                    {"id": 30800, "name": "Prime Light Beam"}
+                ])),
+                p if p.starts_with("/items?ids=") => Ok(serde_json::json!([
+                    {
+                        "id": 30699,
+                        "name": "Bolt",
+                        "type": "Weapon",
+                        "rarity": "Legendary",
+                        "level": 80,
+                        "details": {"type": "Sword"}
+                    },
+                    {
+                        "id": 46767,
+                        "name": "Zojja's Flanged Mace",
+                        "type": "Weapon",
+                        "rarity": "Ascended",
+                        "level": 80,
+                        "details": {"type": "Mace"}
+                    },
+                    {
+                        "id": 24615,
+                        "name": "Superior Sigil of Force",
+                        "type": "UpgradeComponent",
+                        "rarity": "Exotic",
+                        "level": 60,
+                        "details": {"type": "Sigil"}
+                    }
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let res = client
+            .get_character_details("full-key", "Gunnar Ironbrew", true, false)
+            .await
+            .unwrap();
+
+        // Top-level equipment includes type/subtype/location
+        assert_eq!(res["equipment"][0]["name"], "Bolt");
+        assert_eq!(res["equipment"][0]["type"], "Weapon");
+        assert_eq!(res["equipment"][0]["subtype"], "Sword");
+        assert_eq!(res["equipment"][0]["location"], "EquippedFromLegendaryArmory");
+
+        // Equipment tabs sorted by tab number (1 then 2)
+        let eq_tabs = res["equipment_tabs"].as_array().unwrap();
+        assert_eq!(eq_tabs.len(), 2);
+        assert_eq!(eq_tabs[0]["tab"], 1);
+        assert_eq!(eq_tabs[0]["name"], "Power Holo");
+        assert_eq!(eq_tabs[0]["is_active"], true);
+        assert_eq!(eq_tabs[0]["equipment"][0]["subtype"], "Sword");
+        assert_eq!(eq_tabs[1]["tab"], 2);
+        assert_eq!(eq_tabs[1]["name"], "Heal Mech");
+        assert_eq!(eq_tabs[1]["equipment"][0]["subtype"], "Mace");
+        assert_eq!(eq_tabs[1]["equipment"][0]["location"], "Armory");
+
+        // Build tabs resolve elite spec, specializations, traits, skills, skipping null slots
+        let build_tabs = res["build_tabs"].as_array().unwrap();
+        assert_eq!(build_tabs.len(), 1);
+        assert_eq!(build_tabs[0]["elite_specialization"], "Holosmith");
+        let specs = build_tabs[0]["specializations"].as_array().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0]["name"], "Explosives");
+        assert_eq!(specs[0]["traits"], serde_json::json!(["Glass Cannon", "Big Boomer"]));
+        assert_eq!(specs[1]["name"], "Holosmith");
+        assert_eq!(specs[1]["elite"], true);
+        assert_eq!(build_tabs[0]["skills"]["heal"], "Healing Turret");
+        assert_eq!(
+            build_tabs[0]["skills"]["utilities"],
+            serde_json::json!(["Rifle Turret", "Throw Mine"])
+        );
+        assert_eq!(build_tabs[0]["skills"]["elite"], "Prime Light Beam");
+
+        // Single batched /items?ids= call covered both active equipment and inactive tabs
+        let items_calls = req_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/items?ids="))
+            .count();
+        assert_eq!(items_calls, 1);
+
+        // include_tabs=false omits equipment_tabs & build_tabs
+        let no_tabs = client
+            .get_character_details("full-key", "Gunnar Ironbrew", false, false)
+            .await
+            .unwrap();
+        assert!(no_tabs.get("equipment_tabs").is_none());
+        assert!(no_tabs.get("build_tabs").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_character_details_without_builds_scope_degrades_gracefully() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-char-only",
+                    "name": "char-only",
+                    "permissions": ["account", "characters"]
+                })),
+                "/characters/Astrid" => Ok(serde_json::json!({
+                    "name": "Astrid",
+                    "race": "Asura",
+                    "gender": "Female",
+                    "profession": "Elementalist",
+                    "level": 80,
+                    "age": 7200,
+                    "created": "2025-01-01T00:00:00Z",
+                    "deaths": 5,
+                    "crafting": [],
+                    "equipment": []
+                })),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let res = client
+            .get_character_details("char-only", "Astrid", true, false)
+            .await
+            .unwrap();
+        assert_eq!(res["name"], "Astrid");
+        assert!(res["tabs_note"].as_str().unwrap().contains("builds"));
+        assert!(res.get("equipment_tabs").is_none());
+        assert!(res.get("build_tabs").is_none());
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("equipmenttabs") || p.contains("buildtabs"))
+        );
+
+        // Reject empty or dot-segment character names
+        let empty_err = client
+            .get_character_details("char-only", "  ", true, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, CoreError::Other(_)));
+        let dot_err = client
+            .get_character_details("char-only", "..", true, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(dot_err, CoreError::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_character_details_inventories_scope_and_null_tab_fields() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-char-inv",
+                    "name": "char-inv",
+                    "permissions": ["account", "characters", "inventories"]
+                })),
+                "/characters/Astrid" => Ok(serde_json::json!({
+                    "name": "Astrid",
+                    "race": "Norn",
+                    "gender": "Female",
+                    "profession": "Guardian",
+                    "level": 80,
+                    "age": 3600,
+                    "created": "2025-01-01T00:00:00Z",
+                    "deaths": 1,
+                    "crafting": [],
+                    "equipment": []
+                })),
+                "/characters/Astrid/equipmenttabs?tabs=all" => Ok(serde_json::json!([
+                    {
+                        "tab": 1,
+                        "name": null,
+                        "is_active": true,
+                        "equipment": [
+                            {"id": 30699, "slot": null, "upgrades": null, "infusions": null}
+                        ]
+                    }
+                ])),
+                p if p.starts_with("/items?ids=") => Ok(serde_json::json!([{
+                    "id": 30699,
+                    "name": "Bolt",
+                    "type": "Weapon",
+                    "rarity": "Legendary",
+                    "level": 80,
+                    "details": {"type": "Sword"}
+                }])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let res = client
+            .get_character_details("char-inv", "Astrid", true, false)
+            .await
+            .unwrap();
+        assert_eq!(res["equipment_tabs"].as_array().unwrap().len(), 1);
+        assert_eq!(res["equipment_tabs"][0]["equipment"][0]["name"], "Bolt");
+        assert!(res.get("build_tabs").is_none());
+        assert!(res["build_tabs_note"].as_str().unwrap().contains("builds"));
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("buildtabs"))
+        );
+
+        // Also verify category matching precision (Sword != Greatsword, Spear == Harpoon != Speargun, punctuation != all)
+        assert!(legendary_armory_category_matches("Weapon", Some("Sword"), None, &normalize_category_token("Sword")));
+        assert!(!legendary_armory_category_matches("Weapon", Some("Greatsword"), None, &normalize_category_token("Sword")));
+        assert!(legendary_armory_category_matches("Weapon", Some("Harpoon"), None, &normalize_category_token("Spear")));
+        assert!(!legendary_armory_category_matches("Weapon", Some("Speargun"), None, &normalize_category_token("Spear")));
+        assert!(legendary_armory_category_matches("Weapon", Some("Speargun"), None, &normalize_category_token("Harpoon Gun")));
+        assert!(!legendary_armory_category_matches("Weapon", Some("Sword"), None, &normalize_category_token("!!!")));
+        assert!(!legendary_armory_category_matches("Armor", Some("HelmAquatic"), Some("Light"), &normalize_category_token("Helm")));
+        assert!(legendary_armory_category_matches("Armor", Some("HelmAquatic"), Some("Light"), &normalize_category_token("Aquabreather")));
     }
 }
