@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::Result;
@@ -136,6 +136,72 @@ impl CacheStore {
         .execute(&self.pool)
         .await?;
 
+        Ok(())
+    }
+
+    pub async fn get_json_many<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, T>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let now = Utc::now().timestamp();
+        let mut results = HashMap::new();
+        for chunk in keys.chunks(200) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT cache_key, value FROM kv_cache WHERE namespace = ? AND expires_at > ? AND cache_key IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&sql).bind(namespace).bind(now);
+            for key in chunk {
+                query = query.bind(key);
+            }
+            let rows = query.fetch_all(&self.pool).await?;
+            for row in rows {
+                let cache_key: String = row.try_get("cache_key")?;
+                let raw: String = row.try_get("value")?;
+                if let Ok(val) = serde_json::from_str::<T>(&raw) {
+                    results.insert(cache_key, val);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub async fn set_json_many<T: Serialize>(
+        &self,
+        namespace: &str,
+        entries: &[(String, &T)],
+        ttl_secs: i64,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let expires_at = Utc::now().timestamp() + ttl_secs;
+        let mut tx = self.pool.begin().await?;
+        for (key, value) in entries {
+            let serialized = serde_json::to_string(value)?;
+            sqlx::query(
+                r#"
+                INSERT INTO kv_cache (namespace, cache_key, value, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(namespace, cache_key) DO UPDATE SET
+                    value = excluded.value,
+                    expires_at = excluded.expires_at
+                "#,
+            )
+            .bind(namespace)
+            .bind(key)
+            .bind(serialized)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -383,5 +449,36 @@ mod tests {
 
         let fresh: Option<serde_json::Value> = cache.get_json("account", "fresh").await.unwrap();
         assert_eq!(fresh, Some(serde_json::json!(3)));
+    }
+
+    #[tokio::test]
+    async fn test_get_and_set_json_many() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let v1 = serde_json::json!({"id": 1});
+        let v2 = serde_json::json!({"id": 2});
+        let v3 = serde_json::json!({"id": 3});
+
+        cache
+            .set_json_many("ach_def", &[("1".to_string(), &v1), ("2".to_string(), &v2)], 120)
+            .await
+            .unwrap();
+        cache
+            .set_json_many("ach_def", &[("3".to_string(), &v3)], -5)
+            .await
+            .unwrap();
+
+        let keys = vec![
+            "1".to_string(),
+            "2".to_string(),
+            "3".to_string(),
+            "missing".to_string(),
+        ];
+        let found: HashMap<String, serde_json::Value> =
+            cache.get_json_many("ach_def", &keys).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found.get("1"), Some(&v1));
+        assert_eq!(found.get("2"), Some(&v2));
+        assert!(!found.contains_key("3"));
+        assert!(!found.contains_key("missing"));
     }
 }

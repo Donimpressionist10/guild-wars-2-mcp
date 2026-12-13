@@ -119,6 +119,45 @@ pub struct SearchAchievementsArgs {
     pub force_refresh: bool,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct WizardsVaultArgs {
+    /// Include the account's Wizard's Vault reward shop listings with resolved item names, Astral Acclaim costs, and remaining stock (default: false). Automatically enabled when listing_type or only_available is set.
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub include_listings: bool,
+    /// Optional shop category filter: "Featured", "Normal", or "Legacy" (case-insensitive).
+    #[serde(default)]
+    pub listing_type: Option<String>,
+    /// When returning shop listings, omit sold-out rewards so only still-purchasable items are shown (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub only_available: bool,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct DailyWeeklyProgressArgs {
+    /// Optional subset of reset trackers to fetch: "worldbosses", "mapchests", "dailycrafting", "dungeons", "raids". Leave empty for all 5.
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
+    pub categories: Vec<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct MasteriesArgs {
+    /// Optional mastery region or expansion filter (e.g. "Tyria", "Maguuma", "Heart of Thorns", "Desert", "Tundra", "Jade", "Sky", "Wild", "Magic").
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Optional substring filter matching mastery track names or individual tier names (e.g. "gliding", "jade bot", "rift", "fractal").
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LookupItemArgs {
     /// Item name (e.g. "Glob of Ectoplasm") or numeric GW2 item ID.
@@ -319,17 +358,89 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get the user's current Wizard's Vault daily, weekly, and special objectives along with progress and Astral Acclaim rewards.")]
+    #[tool(description = "Get the user's current Wizard's Vault season info, daily/weekly/special objectives with progress and Astral Acclaim rewards, and optionally reward shop listings with remaining purchase limits.")]
     async fn get_wizards_vault(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(args): Parameters<RefreshArgs>,
+        Parameters(args): Parameters<WizardsVaultArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_wizards_vault(&key, args.force_refresh).await {
+        match self
+            .gw2
+            .get_wizards_vault(
+                &key,
+                args.include_listings,
+                args.listing_type.as_deref(),
+                args.only_available,
+                args.force_refresh,
+            )
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get today's active Daily and Daily Recommended Fractals from the official GW2 API. Works without an API key, and automatically annotates account completion status and fractal level when an API key with 'progression' scope is configured.")]
+    async fn get_daily_fractals(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<RefreshArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = self.resolve_api_key(&ctx).ok();
+        match self
+            .gw2
+            .get_daily_fractals(key.as_deref(), args.force_refresh)
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get the user's daily and weekly reset lockouts across World Bosses, Hero's Choice Map Chests, Daily Time-Gated Crafting, Dungeon Paths, and Weekly Raid Encounters (completed vs remaining).")]
+    async fn get_daily_weekly_progress(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<DailyWeeklyProgressArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.resolve_api_key(&ctx) {
+            Ok(k) => k,
+            Err(e) => return Self::tool_err(e),
+        };
+        match self
+            .gw2
+            .get_daily_weekly_progress(&key, &args.categories, args.force_refresh)
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get the user's unlocked GW2 Mastery tracks, unlocked/locked tiers, and Mastery Point balances per region, optionally filtered by region/expansion or track/tier name substring.")]
+    async fn get_masteries(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<MasteriesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.resolve_api_key(&ctx) {
+            Ok(k) => k,
+            Err(e) => return Self::tool_err(e),
+        };
+        match self
+            .gw2
+            .get_masteries(
+                &key,
+                args.region.as_deref(),
+                args.query.as_deref(),
+                args.force_refresh,
+            )
+            .await
+        {
             Ok(data) => Self::ok_json(data),
             Err(e) => Self::tool_err(e),
         }
@@ -496,7 +607,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 16);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -506,6 +617,9 @@ mod tests {
             "get_character_details",
             "get_character_inventory",
             "get_wizards_vault",
+            "get_daily_fractals",
+            "get_daily_weekly_progress",
+            "get_masteries",
             "get_trading_post_activity",
             "check_unlocks",
             "search_achievements",
@@ -577,6 +691,38 @@ mod tests {
         assert!(!ach_props.contains_key("query"));
         let ach_required = ach_schema["required"].as_array().unwrap();
         assert!(ach_required.iter().any(|v| v == "queries"));
+
+        // get_daily_weekly_progress: optional `categories: Vec<String>`
+        let dw_schema = schema_for("get_daily_weekly_progress");
+        let dw_props = dw_schema["properties"].as_object().unwrap();
+        assert_eq!(dw_props["categories"]["type"], "array");
+        let dw_required = dw_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(dw_required.is_empty());
+
+        // get_wizards_vault, get_daily_fractals, get_masteries: all args optional
+        for tool_name in ["get_wizards_vault", "get_daily_fractals", "get_masteries"] {
+            let schema = schema_for(tool_name);
+            let required = schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                required.is_empty(),
+                "{tool_name} should have no required arguments"
+            );
+        }
+        let wv_props = schema_for("get_wizards_vault")["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(wv_props["include_listings"]["type"], "boolean");
+        assert_eq!(wv_props["only_available"]["type"], "boolean");
+        assert!(wv_props.contains_key("listing_type"));
     }
 
     #[test]
@@ -643,6 +789,41 @@ mod tests {
             serde_json::from_str(r#"{"category":"dyes","force_refresh":null}"#).unwrap();
         assert_eq!(unlocks.category, "dyes");
         assert!(!unlocks.force_refresh);
+
+        let wv_default: WizardsVaultArgs = serde_json::from_str("{}").unwrap();
+        assert!(!wv_default.include_listings);
+        assert!(wv_default.listing_type.is_none());
+        assert!(!wv_default.only_available);
+        assert!(!wv_default.force_refresh);
+
+        let wv_nulls: WizardsVaultArgs = serde_json::from_str(
+            r#"{"include_listings":null,"only_available":null,"force_refresh":null,"listing_type":"Featured"}"#,
+        )
+        .unwrap();
+        assert!(!wv_nulls.include_listings);
+        assert_eq!(wv_nulls.listing_type.as_deref(), Some("Featured"));
+        assert!(!wv_nulls.only_available);
+        assert!(!wv_nulls.force_refresh);
+
+        let dw_args: DailyWeeklyProgressArgs = serde_json::from_str(
+            r#"{"categories":["worldbosses","raids"],"force_refresh":true}"#,
+        )
+        .unwrap();
+        assert_eq!(dw_args.categories, vec!["worldbosses", "raids"]);
+        assert!(dw_args.force_refresh);
+
+        let dw_nulls: DailyWeeklyProgressArgs =
+            serde_json::from_str(r#"{"categories":null,"force_refresh":null}"#).unwrap();
+        assert!(dw_nulls.categories.is_empty());
+        assert!(!dw_nulls.force_refresh);
+
+        let mastery_args: MasteriesArgs = serde_json::from_str(
+            r#"{"region":"Maguuma","query":"gliding","force_refresh":null}"#,
+        )
+        .unwrap();
+        assert_eq!(mastery_args.region.as_deref(), Some("Maguuma"));
+        assert_eq!(mastery_args.query.as_deref(), Some("gliding"));
+        assert!(!mastery_args.force_refresh);
     }
 
     #[tokio::test]
@@ -668,6 +849,9 @@ mod tests {
             "get_character_details",
             "get_character_inventory",
             "get_wizards_vault",
+            "get_daily_fractals",
+            "get_daily_weekly_progress",
+            "get_masteries",
             "get_trading_post_activity",
             "check_unlocks",
             "search_achievements",

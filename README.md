@@ -11,7 +11,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 - **Dual MCP Transports**:
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
-- **13 Official GW2 API v2 MCP Tools**:
+- **16 Official GW2 API v2 MCP Tools**:
   - **Account & Progression** *(requires GW2 API key; all tools cache authenticated responses locally for 150s and accept an optional `force_refresh: true` parameter to bypass the cache)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
@@ -19,11 +19,14 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `list_characters` — list characters with profession, race, level, playtime, and crafting disciplines.
     - `get_character_details` — equipped gear, upgrades, infusions, selected stats, and crafting levels.
     - `get_character_inventory` — inspect all bags and items carried by a character with bag types, item flags/binding/descriptions, material storage deposit status, vendor values, and live Trading Post prices.
-    - `get_wizards_vault` — daily, weekly, and special Wizard's Vault objectives and Astral Acclaim rewards.
+    - `get_wizards_vault` — current Wizard's Vault season info, daily/weekly/special objectives and Astral Acclaim rewards, plus optional reward shop listings (`include_listings`, `listing_type`, `only_available`) with remaining purchase limits.
+    - `get_daily_weekly_progress` — daily and weekly reset lockouts (completed vs remaining) across World Bosses, Hero's Choice Map Chests, Daily Time-Gated Crafting, Dungeon Paths, and Weekly Raid Encounters (`categories` filter optional).
+    - `get_masteries` — unlocked Mastery tracks, unlocked/locked tiers, and Mastery Point balances per region (optionally filtered by `region` or `query`).
     - `get_trading_post_activity` — active buy orders, sell listings, and delivery box gold/items.
     - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`).
     - `search_achievements` — batch-search account achievement progress for one or more names or IDs (`queries`) in a single call.
   - **Public Game Data** *(no API key required)*:
+    - `get_daily_fractals` — today's active Daily and Daily Recommended Fractals (`/v2/achievements/categories/88`); automatically annotates account completion status and fractal level when an API key with `progression` scope is configured.
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
     - `get_crafting_recipes` — crafting recipes for an output item (by numeric ID or cached item name) with resolved ingredients and live Trading Post cost estimates.
