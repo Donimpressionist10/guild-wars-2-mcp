@@ -14,15 +14,15 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 - **13 Official GW2 API v2 MCP Tools**:
   - **Account & Progression** *(requires GW2 API key)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
-    - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional filtering.
-    - `search_owned_items` — search bank, material storage, shared inventory, and character bags by item name or ID.
+    - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
+    - `search_owned_items` — batch-search bank, material storage, shared inventory, and character bags for one or more item names or IDs (`queries`) in a single call.
     - `list_characters` — list characters with profession, race, level, playtime, and crafting disciplines.
     - `get_character_details` — equipped gear, upgrades, infusions, selected stats, and crafting levels.
     - `get_character_inventory` — inspect all bags and items carried by a character with bag types, item flags/binding/descriptions, material storage deposit status, vendor values, and live Trading Post prices.
     - `get_wizards_vault` — daily, weekly, and special Wizard's Vault objectives and Astral Acclaim rewards.
     - `get_trading_post_activity` — active buy orders, sell listings, and delivery box gold/items.
     - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`).
-    - `search_achievements` — search account achievement progress by name or ID.
+    - `search_achievements` — batch-search account achievement progress for one or more names or IDs (`queries`) in a single call.
   - **Public Game Data** *(no API key required)*:
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
