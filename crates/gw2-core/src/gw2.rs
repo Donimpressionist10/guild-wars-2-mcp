@@ -1,3 +1,4 @@
+use chrono::{DateTime, Timelike, Utc};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +21,7 @@ const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
 const WIZARDS_VAULT_SEASON_TTL_SECS: i64 = 6 * 3600;
 const DAILY_ROTATION_TTL_SECS: i64 = 300;
 const DAILY_FRACTALS_CATEGORY_ID: u64 = 88;
+const MAX_DAILY_WEEKLY_CATEGORIES_INPUT: usize = 32;
 const SYNC_BATCH_SIZE: usize = 200;
 const SYNC_BATCH_DELAY: Duration = Duration::from_millis(250);
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -454,8 +456,6 @@ pub struct MasteryPointRegionTotal {
 pub struct AccountMasteryPoints {
     #[serde(default)]
     pub totals: Vec<MasteryPointRegionTotal>,
-    #[serde(default)]
-    pub unlocked: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,36 +720,32 @@ impl Gw2Client {
         &self,
         ids: &[u64],
     ) -> Result<HashMap<u64, AchievementDef>> {
-        let unique: Vec<u64> = ids
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let mut map: HashMap<u64, AchievementDef> = HashMap::new();
-        let mut missing = Vec::new();
-
-        for id in &unique {
-            match self
-                .cache
-                .get_json::<AchievementDef>("ach_def", &id.to_string())
-                .await
-            {
-                Ok(Some(d)) => {
-                    map.insert(d.id, d);
-                }
-                Ok(None) => missing.push(*id),
-                Err(err) => {
-                    tracing::warn!(
-                        achievement_id = id,
-                        error = %err,
-                        "Failed to read achievement definition from SQLite cache; fetching live"
-                    );
-                    missing.push(*id);
-                }
-            }
+        let mut seen = HashSet::new();
+        let unique: Vec<u64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
         }
+
+        let keys: Vec<String> = unique.iter().map(u64::to_string).collect();
+        let mut map: HashMap<u64, AchievementDef> = match self
+            .cache
+            .get_json_many::<AchievementDef>("ach_def", &keys)
+            .await
+        {
+            Ok(cached) => cached.into_values().map(|d| (d.id, d)).collect(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to batch-read achievement definitions from SQLite cache; fetching live"
+                );
+                HashMap::new()
+            }
+        };
+
+        let missing: Vec<u64> = unique
+            .into_iter()
+            .filter(|id| !map.contains_key(id))
+            .collect();
 
         for chunk in missing.chunks(200) {
             let ids_param = chunk
@@ -762,11 +758,21 @@ impl Gw2Client {
                 .await
             {
                 Ok(fetched) => {
+                    let cache_entries: Vec<(String, &AchievementDef)> = fetched
+                        .iter()
+                        .map(|d| (d.id.to_string(), d))
+                        .collect();
+                    if let Err(err) = self
+                        .cache
+                        .set_json_many("ach_def", &cache_entries, STATIC_DEF_TTL_SECS * 7)
+                        .await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to batch-write achievement definitions to SQLite cache"
+                        );
+                    }
                     for d in fetched {
-                        let _ = self
-                            .cache
-                            .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
-                            .await;
                         map.insert(d.id, d);
                     }
                 }
@@ -776,6 +782,25 @@ impl Gw2Client {
         }
 
         Ok(map)
+    }
+
+    async fn fetch_id_checklist(
+        &self,
+        static_cache_key: &str,
+        static_path: &str,
+        account_path: &str,
+        api_key: &str,
+        force_refresh: bool,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        tokio::try_join!(
+            self.get_cached_static_json::<Vec<String>>(
+                static_cache_key,
+                static_path,
+                STATIC_DEF_TTL_SECS,
+                false,
+            ),
+            self.get_account_json::<Vec<String>>(account_path, api_key, force_refresh),
+        )
     }
 
     pub async fn token_info(&self, api_key: &str) -> Result<TokenInfo> {
@@ -1461,7 +1486,7 @@ impl Gw2Client {
                 "wizardsvault_season",
                 "/wizardsvault",
                 WIZARDS_VAULT_SEASON_TTL_SECS,
-                force_refresh,
+                false,
             ),
             self.get_account_json::<WizardsVaultListing>(
                 "/account/wizardsvault/daily",
@@ -1494,31 +1519,57 @@ impl Gw2Client {
             }
         );
 
+        let mut errors = serde_json::Map::new();
+        let mut first_account_err: Option<CoreError> = None;
+        let mut succeeded_account_sections = 0usize;
+
         let season = match season {
             Ok(v) => Some(v),
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to fetch /wizardsvault season info");
+                errors.insert("season".into(), serde_json::Value::String(err.to_string()));
                 None
             }
         };
         let daily = match daily {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                succeeded_account_sections += 1;
+                Some(v)
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/daily");
+                errors.insert("daily".into(), serde_json::Value::String(err.to_string()));
+                if first_account_err.is_none() {
+                    first_account_err = Some(err);
+                }
                 None
             }
         };
         let weekly = match weekly {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                succeeded_account_sections += 1;
+                Some(v)
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/weekly");
+                errors.insert("weekly".into(), serde_json::Value::String(err.to_string()));
+                if first_account_err.is_none() {
+                    first_account_err = Some(err);
+                }
                 None
             }
         };
         let special = match special {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                succeeded_account_sections += 1;
+                Some(v)
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/special");
+                errors.insert("special".into(), serde_json::Value::String(err.to_string()));
+                if first_account_err.is_none() {
+                    first_account_err = Some(err);
+                }
                 None
             }
         };
@@ -1533,6 +1584,7 @@ impl Gw2Client {
         if let Some(listings_res) = raw_listings {
             match listings_res {
                 Ok(all_listings) => {
+                    succeeded_account_sections += 1;
                     let mut scoped: Vec<WizardsVaultShopListing> = all_listings
                         .into_iter()
                         .filter(|entry| {
@@ -1567,7 +1619,16 @@ impl Gw2Client {
                     }
 
                     let item_ids: Vec<u64> = selected.iter().map(|e| e.item_id).collect();
-                    let items_map = self.get_items_by_ids(&item_ids).await.unwrap_or_default();
+                    let items_map = match self.get_items_by_ids(&item_ids).await {
+                        Ok(map) => map,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to resolve item names for Wizard's Vault listings"
+                            );
+                            HashMap::new()
+                        }
+                    };
 
                     let formatted: Vec<serde_json::Value> = selected
                         .into_iter()
@@ -1576,10 +1637,14 @@ impl Gw2Client {
                                 .get(&entry.item_id)
                                 .map(|i| i.name.clone())
                                 .unwrap_or_else(|| format!("Item #{}", entry.item_id));
-                            let purchased = entry.purchased.unwrap_or(0);
+                            // Preserve `null` for unlimited items where ArenaNet omits `purchased`.
+                            let purchased = match entry.purchase_limit {
+                                Some(_) => Some(entry.purchased.unwrap_or(0)),
+                                None => entry.purchased,
+                            };
                             let remaining = entry
                                 .purchase_limit
-                                .map(|limit| limit.saturating_sub(purchased));
+                                .map(|limit| limit.saturating_sub(entry.purchased.unwrap_or(0)));
                             let sold_out = is_vault_listing_sold_out(&entry);
 
                             serde_json::json!({
@@ -1609,9 +1674,23 @@ impl Gw2Client {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to fetch /account/wizardsvault/listings");
+                    errors.insert("listings".into(), serde_json::Value::String(err.to_string()));
+                    if first_account_err.is_none() {
+                        first_account_err = Some(err);
+                    }
                     payload["listings"] = serde_json::Value::Null;
                 }
             }
+        }
+
+        if succeeded_account_sections == 0
+            && let Some(err) = first_account_err
+        {
+            return Err(err);
+        }
+
+        if !errors.is_empty() {
+            payload["errors"] = serde_json::Value::Object(errors);
         }
 
         Ok(payload)
@@ -2019,49 +2098,12 @@ impl Gw2Client {
             }
         }
 
-        let mut defs_by_id: HashMap<u64, AchievementDef> = HashMap::new();
-
         // Resolve explicitly requested numeric achievement IDs (cache + batched /achievements?ids=...)
-        if !numeric_ids.is_empty() {
-            let mut missing_numeric = Vec::new();
-            for id in &numeric_ids {
-                if let Some(d) = self
-                    .cache
-                    .get_json::<AchievementDef>("ach_def", &id.to_string())
-                    .await?
-                {
-                    defs_by_id.insert(d.id, d);
-                } else {
-                    missing_numeric.push(*id);
-                }
-            }
-
-            for chunk in missing_numeric.chunks(200) {
-                let ids_param = chunk
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                match self
-                    .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
-                    .await
-                {
-                    Ok(fetched) => {
-                        for d in fetched {
-                            let _ = self
-                                .cache
-                                .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
-                                .await;
-                            defs_by_id.insert(d.id, d);
-                        }
-                    }
-                    Err(CoreError::ApiError { status: 404, .. }) => {
-                        // All IDs in this chunk are invalid/non-existent; leave unmatched
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        let defs_by_id: HashMap<u64, AchievementDef> = if !numeric_ids.is_empty() {
+            self.get_achievement_defs_by_ids(&numeric_ids).await?
+        } else {
+            HashMap::new()
+        };
 
         // Load tracked account achievement definitions once if any text query is present
         let mut tracked_defs: Vec<AchievementDef> = Vec::new();
@@ -2069,16 +2111,23 @@ impl Gw2Client {
             let mut all_ids: Vec<u64> = progress_map.keys().copied().collect();
             all_ids.sort_unstable();
 
+            let uncached_keys: Vec<String> = all_ids
+                .iter()
+                .filter(|id| !defs_by_id.contains_key(id))
+                .map(u64::to_string)
+                .collect();
+            let cached_tracked = self
+                .cache
+                .get_json_many::<AchievementDef>("ach_def", &uncached_keys)
+                .await
+                .unwrap_or_default();
+
             let mut missing_ids = Vec::new();
             for id in &all_ids {
                 if let Some(d) = defs_by_id.get(id) {
                     tracked_defs.push(d.clone());
-                } else if let Some(d) = self
-                    .cache
-                    .get_json::<AchievementDef>("ach_def", &id.to_string())
-                    .await?
-                {
-                    tracked_defs.push(d);
+                } else if let Some(d) = cached_tracked.get(&id.to_string()) {
+                    tracked_defs.push(d.clone());
                 } else {
                     missing_ids.push(*id);
                 }
@@ -2095,13 +2144,15 @@ impl Gw2Client {
                     .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
                     .await
                 {
-                    for d in fetched {
-                        let _ = self
-                            .cache
-                            .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
-                            .await;
-                        tracked_defs.push(d);
-                    }
+                    let cache_entries: Vec<(String, &AchievementDef)> = fetched
+                        .iter()
+                        .map(|d| (d.id.to_string(), d))
+                        .collect();
+                    let _ = self
+                        .cache
+                        .set_json_many("ach_def", &cache_entries, STATIC_DEF_TTL_SECS * 7)
+                        .await;
+                    tracked_defs.extend(fetched);
                 }
             }
 
@@ -2125,98 +2176,121 @@ impl Gw2Client {
         force_refresh: bool,
     ) -> Result<serde_json::Value> {
         let cat_path = format!("/achievements/categories/{DAILY_FRACTALS_CATEGORY_ID}");
-        let category: AchievementCategory = self
-            .get_cached_static_json(
-                "daily_fractals_cat88",
-                &cat_path,
-                DAILY_ROTATION_TTL_SECS,
-                force_refresh,
-            )
-            .await?;
+        // Clamp shared public rotation cache TTL to 00:00 UTC reset so daily rollover is immediate
+        // and unauthenticated callers cannot force-bypass the shared public cache.
+        let rotation_ttl = DAILY_ROTATION_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
+        let trimmed_key = api_key.map(str::trim).filter(|s| !s.is_empty());
 
-        let defs_by_id = self
-            .get_achievement_defs_by_ids(&category.achievements)
-            .await?;
+        let rotation_fut = async {
+            let category: AchievementCategory = self
+                .get_cached_static_json("daily_fractals_cat88", &cat_path, rotation_ttl, false)
+                .await?;
+            let defs_by_id = self
+                .get_achievement_defs_by_ids(&category.achievements)
+                .await?;
+            Ok::<_, CoreError>((category, defs_by_id))
+        };
 
-        let mut completed_ids: Option<HashSet<u64>> = None;
-        let mut account_fractal_level: Option<u32> = None;
-        let mut account_progress_note: Option<String> = None;
+        let account_fut = async {
+            let mut completed_ids: Option<HashSet<u64>> = None;
+            let mut account_fractal_level: Option<u32> = None;
+            let mut account_progress_note: Option<String> = None;
 
-        if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-            match self
-                .ensure_permissions(key, &["progression"], force_refresh)
-                .await
-            {
-                Ok(token) => {
-                    let has_account_scope = token.permissions.iter().any(|p| p == "account");
-                    let (achs_res, acct_res) = tokio::join!(
-                        self.get_account_json::<Vec<AccountAchievement>>(
-                            "/account/achievements",
-                            key,
-                            force_refresh,
-                        ),
-                        async {
-                            if has_account_scope {
-                                Some(
-                                    self.get_account_json::<AccountInfo>(
-                                        "/account",
-                                        key,
-                                        force_refresh,
+            if let Some(key) = trimmed_key {
+                match self
+                    .ensure_permissions(key, &["progression"], force_refresh)
+                    .await
+                {
+                    Ok(token) => {
+                        let has_account_scope = token.permissions.iter().any(|p| p == "account");
+                        let (achs_res, acct_res) = tokio::join!(
+                            self.get_account_json::<Vec<AccountAchievement>>(
+                                "/account/achievements",
+                                key,
+                                force_refresh,
+                            ),
+                            async {
+                                if has_account_scope {
+                                    Some(
+                                        self.get_account_json::<AccountInfo>(
+                                            "/account",
+                                            key,
+                                            force_refresh,
+                                        )
+                                        .await,
                                     )
-                                    .await,
-                                )
-                            } else {
-                                None
+                                } else {
+                                    None
+                                }
+                            }
+                        );
+
+                        match achs_res {
+                            Ok(achs) => {
+                                completed_ids = Some(
+                                    achs.into_iter()
+                                        .filter(|a| a.done)
+                                        .map(|a| a.id)
+                                        .collect(),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Failed to fetch /account/achievements for daily fractals"
+                                );
+                                account_progress_note = Some(format!(
+                                    "Could not load account completion status: {err}"
+                                ));
                             }
                         }
-                    );
 
-                    match achs_res {
-                        Ok(achs) => {
-                            completed_ids = Some(
-                                achs.into_iter()
-                                    .filter(|a| a.done)
-                                    .map(|a| a.id)
-                                    .collect(),
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Failed to fetch /account/achievements for daily fractals"
-                            );
-                            account_progress_note = Some(format!(
-                                "Could not load account completion status: {err}"
-                            ));
+                        match acct_res {
+                            Some(Ok(acct)) => {
+                                account_fractal_level = Some(acct.fractal_level);
+                            }
+                            Some(Err(err)) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Failed to fetch /account for daily fractals level"
+                                );
+                            }
+                            None => {}
                         }
                     }
-
-                    if let Some(Ok(acct)) = acct_res {
-                        account_fractal_level = Some(acct.fractal_level);
+                    Err(CoreError::MissingPermission(scope)) => {
+                        account_progress_note = Some(format!(
+                            "API key is missing '{scope}' permission; returning public Daily Fractal rotation without account completion status."
+                        ));
                     }
-                }
-                Err(CoreError::MissingPermission(scope)) => {
-                    account_progress_note = Some(format!(
-                        "API key is missing '{scope}' permission; returning public Daily Fractal rotation without account completion status."
-                    ));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Failed to validate API key for daily fractals account progress"
-                    );
-                    account_progress_note = Some(format!(
-                        "Could not validate API key for completion status; returning public rotation only ({err})."
-                    ));
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to validate API key for daily fractals account progress"
+                        );
+                        account_progress_note = Some(format!(
+                            "Could not validate API key for completion status; returning public rotation only ({err})."
+                        ));
+                    }
                 }
             }
-        }
+
+            (completed_ids, account_fractal_level, account_progress_note)
+        };
+
+        let (rotation_res, (completed_ids, account_fractal_level, account_progress_note)) =
+            tokio::join!(rotation_fut, account_fut);
+        let (category, defs_by_id) = rotation_res?;
 
         let mut daily_by_fractal: BTreeMap<String, Vec<(u32, serde_json::Value)>> = BTreeMap::new();
         let mut recommended: Vec<(u32, serde_json::Value)> = Vec::new();
         let mut other: Vec<serde_json::Value> = Vec::new();
+        let mut seen_ids: HashSet<u64> = HashSet::new();
 
         for &id in &category.achievements {
+            if !seen_ids.insert(id) {
+                continue;
+            }
             let Some(def) = defs_by_id.get(&id) else {
                 continue;
             };
@@ -2311,19 +2385,14 @@ impl Gw2Client {
             async {
                 if selection.world_bosses {
                     Some(
-                        tokio::try_join!(
-                            self.get_cached_static_json::<Vec<String>>(
-                                "worldbosses_all",
-                                "/worldbosses",
-                                STATIC_DEF_TTL_SECS,
-                                false,
-                            ),
-                            self.get_account_json::<Vec<String>>(
-                                "/account/worldbosses",
-                                api_key,
-                                force_refresh,
-                            ),
-                        ),
+                        self.fetch_id_checklist(
+                            "worldbosses_all",
+                            "/worldbosses",
+                            "/account/worldbosses",
+                            api_key,
+                            force_refresh,
+                        )
+                        .await,
                     )
                 } else {
                     None
@@ -2332,19 +2401,14 @@ impl Gw2Client {
             async {
                 if selection.map_chests {
                     Some(
-                        tokio::try_join!(
-                            self.get_cached_static_json::<Vec<String>>(
-                                "mapchests_all",
-                                "/mapchests",
-                                STATIC_DEF_TTL_SECS,
-                                false,
-                            ),
-                            self.get_account_json::<Vec<String>>(
-                                "/account/mapchests",
-                                api_key,
-                                force_refresh,
-                            ),
-                        ),
+                        self.fetch_id_checklist(
+                            "mapchests_all",
+                            "/mapchests",
+                            "/account/mapchests",
+                            api_key,
+                            force_refresh,
+                        )
+                        .await,
                     )
                 } else {
                     None
@@ -2353,19 +2417,14 @@ impl Gw2Client {
             async {
                 if selection.daily_crafting {
                     Some(
-                        tokio::try_join!(
-                            self.get_cached_static_json::<Vec<String>>(
-                                "dailycrafting_all",
-                                "/dailycrafting",
-                                STATIC_DEF_TTL_SECS,
-                                false,
-                            ),
-                            self.get_account_json::<Vec<String>>(
-                                "/account/dailycrafting",
-                                api_key,
-                                force_refresh,
-                            ),
-                        ),
+                        self.fetch_id_checklist(
+                            "dailycrafting_all",
+                            "/dailycrafting",
+                            "/account/dailycrafting",
+                            api_key,
+                            force_refresh,
+                        )
+                        .await,
                     )
                 } else {
                     None
@@ -2416,48 +2475,32 @@ impl Gw2Client {
         );
 
         let mut payload = serde_json::Map::new();
+        let mut errors = serde_json::Map::new();
+        let mut succeeded_count = 0usize;
+        let mut first_err: Option<CoreError> = None;
 
-        if let Some(res) = wb_res {
-            match res {
-                Ok((all_ids, done_ids)) => {
-                    payload.insert(
-                        "world_bosses".into(),
-                        summarize_id_checklist("daily", &all_ids, &done_ids),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to fetch world boss progress");
-                    payload.insert("world_bosses".into(), serde_json::Value::Null);
-                }
-            }
-        }
-
-        if let Some(res) = mc_res {
-            match res {
-                Ok((all_ids, done_ids)) => {
-                    payload.insert(
-                        "map_chests".into(),
-                        summarize_id_checklist("daily", &all_ids, &done_ids),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to fetch map chest progress");
-                    payload.insert("map_chests".into(), serde_json::Value::Null);
-                }
-            }
-        }
-
-        if let Some(res) = dc_res {
-            match res {
-                Ok((all_ids, done_ids)) => {
-                    payload.insert(
-                        "daily_crafting".into(),
-                        summarize_id_checklist("daily", &all_ids, &done_ids),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to fetch daily crafting progress");
-                    payload.insert("daily_crafting".into(), serde_json::Value::Null);
+        for (key, res) in [
+            ("world_bosses", wb_res),
+            ("map_chests", mc_res),
+            ("daily_crafting", dc_res),
+        ] {
+            if let Some(res) = res {
+                match res {
+                    Ok((all_ids, done_ids)) => {
+                        succeeded_count += 1;
+                        payload.insert(
+                            key.into(),
+                            summarize_id_checklist("daily", &all_ids, &done_ids),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(category = key, error = %err, "Failed to fetch daily progress category");
+                        errors.insert(key.into(), serde_json::Value::String(err.to_string()));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        payload.insert(key.into(), serde_json::Value::Null);
+                    }
                 }
             }
         }
@@ -2465,6 +2508,7 @@ impl Gw2Client {
         if let Some(res) = dg_res {
             match res {
                 Ok((dungeons, done_paths)) => {
+                    succeeded_count += 1;
                     payload.insert(
                         "dungeons".into(),
                         summarize_dungeon_progress(&dungeons, &done_paths),
@@ -2472,6 +2516,10 @@ impl Gw2Client {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to fetch dungeon progress");
+                    errors.insert("dungeons".into(), serde_json::Value::String(err.to_string()));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                     payload.insert("dungeons".into(), serde_json::Value::Null);
                 }
             }
@@ -2480,6 +2528,7 @@ impl Gw2Client {
         if let Some(res) = raid_res {
             match res {
                 Ok((raids, done_encounters)) => {
+                    succeeded_count += 1;
                     payload.insert(
                         "raids".into(),
                         summarize_raid_progress(&raids, &done_encounters),
@@ -2487,9 +2536,23 @@ impl Gw2Client {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to fetch raid progress");
+                    errors.insert("raids".into(), serde_json::Value::String(err.to_string()));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                     payload.insert("raids".into(), serde_json::Value::Null);
                 }
             }
+        }
+
+        if succeeded_count == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+
+        if !errors.is_empty() {
+            payload.insert("errors".into(), serde_json::Value::Object(errors));
         }
 
         Ok(serde_json::Value::Object(payload))
@@ -2527,10 +2590,14 @@ impl Gw2Client {
 
         let mut defs = defs_res?;
         let acct_masteries = acct_masteries_res?;
+        let mut mastery_points_note: Option<String> = None;
         let acct_points = match acct_points_res {
             Ok(pts) => Some(pts),
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to fetch /account/mastery/points");
+                mastery_points_note = Some(format!(
+                    "Could not load mastery point balances: {err}"
+                ));
                 None
             }
         };
@@ -2611,7 +2678,9 @@ impl Gw2Client {
                 .collect();
 
             let highest_unlocked_tier = unlocked_tiers.last().copied();
-            let next_locked_tier = locked_tiers.first().copied();
+            let next_locked = def.levels.get(unlocked_levels);
+            let next_locked_tier = next_locked.map(|l| l.name.as_str());
+            let next_locked_tier_point_cost = next_locked.map(|l| l.point_cost);
 
             tracks.push(serde_json::json!({
                 "id": def.id,
@@ -2622,6 +2691,7 @@ impl Gw2Client {
                 "completed": completed,
                 "highest_unlocked_tier": highest_unlocked_tier,
                 "next_locked_tier": next_locked_tier,
+                "next_locked_tier_point_cost": next_locked_tier_point_cost,
                 "unlocked_tiers": unlocked_tiers,
                 "locked_tiers": locked_tiers,
             }));
@@ -2647,7 +2717,7 @@ impl Gw2Client {
                 .collect()
         });
 
-        Ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "summary": {
                 "total_tracks_matched": tracks.len(),
                 "completed_tracks": completed_tracks,
@@ -2658,8 +2728,18 @@ impl Gw2Client {
             },
             "mastery_points": mastery_points,
             "tracks": tracks,
-        }))
+        });
+        if let Some(note) = mastery_points_note {
+            payload["mastery_points_note"] = serde_json::Value::String(note);
+        }
+
+        Ok(payload)
     }
+}
+
+fn secs_until_next_utc_midnight(now: DateTime<Utc>) -> i64 {
+    let elapsed = i64::from(now.num_seconds_from_midnight());
+    (86_400 - elapsed).max(1)
 }
 
 fn normalize_wizards_vault_listing_type(raw: Option<&str>) -> Result<Option<&'static str>> {
@@ -2748,6 +2828,11 @@ impl DailyWeeklyCategorySelection {
                 raids: true,
             });
         }
+        if categories.len() > MAX_DAILY_WEEKLY_CATEGORIES_INPUT {
+            return Err(CoreError::Other(format!(
+                "Too many category filters (max {MAX_DAILY_WEEKLY_CATEGORIES_INPUT}). Supported: worldbosses, mapchests, dailycrafting, dungeons, raids."
+            )));
+        }
 
         let mut sel = Self::default();
         for raw in categories {
@@ -2758,7 +2843,7 @@ impl DailyWeeklyCategorySelection {
                         .to_string(),
                 ));
             }
-            let normalized = trimmed.to_lowercase().replace(['_', '-'], "");
+            let normalized = trimmed.to_lowercase().replace(['_', '-', ' '], "");
             match normalized.as_str() {
                 "worldbosses" => sel.world_bosses = true,
                 "mapchests" => sel.map_chests = true,
@@ -2810,6 +2895,7 @@ fn summarize_dungeon_progress(
     completed_paths: &[String],
 ) -> serde_json::Value {
     let completed_set: HashSet<&str> = completed_paths.iter().map(String::as_str).collect();
+    let mut catalog_ids: HashSet<&str> = HashSet::new();
     let mut total_paths = 0usize;
     let mut dungeon_summaries = Vec::new();
 
@@ -2817,6 +2903,7 @@ fn summarize_dungeon_progress(
         let mut done = Vec::new();
         let mut remaining = Vec::new();
         for path in &dungeon.paths {
+            catalog_ids.insert(path.id.as_str());
             total_paths += 1;
             let entry = serde_json::json!({
                 "id": path.id,
@@ -2835,20 +2922,33 @@ fn summarize_dungeon_progress(
         }));
     }
 
+    let mut unlisted_completed: Vec<&str> = completed_set
+        .iter()
+        .copied()
+        .filter(|id| !catalog_ids.contains(id))
+        .collect();
+    unlisted_completed.sort_unstable();
+    total_paths += unlisted_completed.len();
+
     let mut sorted_done: Vec<&str> = completed_set.into_iter().collect();
     sorted_done.sort_unstable();
 
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "reset": "daily",
         "completed_paths_count": sorted_done.len(),
         "total_paths_count": total_paths,
         "completed_paths": sorted_done,
         "dungeons": dungeon_summaries,
-    })
+    });
+    if !unlisted_completed.is_empty() {
+        out["unlisted_completed"] = serde_json::json!(unlisted_completed);
+    }
+    out
 }
 
 fn summarize_raid_progress(raids: &[RaidDef], completed_encounters: &[String]) -> serde_json::Value {
     let completed_set: HashSet<&str> = completed_encounters.iter().map(String::as_str).collect();
+    let mut catalog_ids: HashSet<&str> = HashSet::new();
     let mut total_encounters = 0usize;
     let mut raid_summaries = Vec::new();
 
@@ -2858,6 +2958,7 @@ fn summarize_raid_progress(raids: &[RaidDef], completed_encounters: &[String]) -
             let mut done = Vec::new();
             let mut remaining = Vec::new();
             for ev in &wing.events {
+                catalog_ids.insert(ev.id.as_str());
                 total_encounters += 1;
                 let entry = serde_json::json!({
                     "id": ev.id,
@@ -2881,28 +2982,40 @@ fn summarize_raid_progress(raids: &[RaidDef], completed_encounters: &[String]) -
         }));
     }
 
+    let mut unlisted_completed: Vec<&str> = completed_set
+        .iter()
+        .copied()
+        .filter(|id| !catalog_ids.contains(id))
+        .collect();
+    unlisted_completed.sort_unstable();
+    total_encounters += unlisted_completed.len();
+
     let mut sorted_done: Vec<&str> = completed_set.into_iter().collect();
     sorted_done.sort_unstable();
 
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "reset": "weekly",
         "completed_encounters_count": sorted_done.len(),
         "total_encounters_count": total_encounters,
         "completed_encounters": sorted_done,
         "raids": raid_summaries,
-    })
+    });
+    if !unlisted_completed.is_empty() {
+        out["unlisted_completed"] = serde_json::json!(unlisted_completed);
+    }
+    out
 }
 
 fn mastery_region_alias(region: &str) -> Option<&'static str> {
     match region.trim().to_lowercase().as_str() {
-        "tyria" | "central tyria" => Some("central tyria"),
-        "maguuma" | "heart of thorns" => Some("heart of thorns"),
-        "desert" | "path of fire" => Some("path of fire"),
-        "tundra" | "icebrood saga" => Some("icebrood saga"),
-        "jade" | "end of dragons" => Some("end of dragons"),
-        "sky" | "secrets of the obscure" => Some("secrets of the obscure"),
-        "wild" | "janthir wilds" => Some("janthir wilds"),
-        "magic" | "visions of eternity" => Some("visions of eternity"),
+        "tyria" | "central tyria" | "core" => Some("central tyria"),
+        "maguuma" | "heart of thorns" | "hot" => Some("heart of thorns"),
+        "desert" | "path of fire" | "pof" => Some("path of fire"),
+        "tundra" | "icebrood saga" | "ibs" => Some("icebrood saga"),
+        "jade" | "end of dragons" | "eod" => Some("end of dragons"),
+        "sky" | "secrets of the obscure" | "soto" => Some("secrets of the obscure"),
+        "wild" | "janthir wilds" | "jw" => Some("janthir wilds"),
+        "magic" | "visions of eternity" | "voe" => Some("visions of eternity"),
         _ => None,
     }
 }
@@ -5109,9 +5222,9 @@ mod tests {
         assert_eq!(featured["listings"][0]["remaining"], 1);
         assert_eq!(featured["listings"][0]["sold_out"], false);
 
-        // 3. only_available omits sold-out items and keeps unlimited items (purchase_limit = null)
+        // 3. only_available omits sold-out items and keeps unlimited items (purchase_limit/purchased/remaining = null)
         let avail = client
-            .get_wizards_vault("api-key-wv", true, None, true, false)
+            .get_wizards_vault("api-key-wv", false, None, true, false)
             .await
             .unwrap();
         assert_eq!(avail["listings_summary"]["total_in_scope"], 4);
@@ -5121,21 +5234,25 @@ mod tests {
         let returned = avail["listings"].as_array().unwrap();
         // Sorted Featured -> Normal -> Legacy
         assert_eq!(returned[0]["type"], "Featured");
+        assert_eq!(returned[0]["purchased"], 0);
         assert_eq!(returned[1]["type"], "Normal");
         assert_eq!(returned[1]["item_name"], "Bag of Coins");
+        assert!(returned[1]["purchased"].is_null());
         assert!(returned[1]["purchase_limit"].is_null());
         assert!(returned[1]["remaining"].is_null());
         assert_eq!(returned[1]["sold_out"], false);
         assert_eq!(returned[2]["type"], "Legacy");
-        // Cached listings reused
+        // Cached listings reused; static season fetched once
         assert_eq!(count("/account/wizardsvault/listings"), 1);
+        assert_eq!(count("/wizardsvault"), 1);
 
-        // 4. force_refresh bypasses cached listings
+        // 4. force_refresh bypasses cached listings but keeps static season cached
         let _ = client
             .get_wizards_vault("api-key-wv", true, None, false, true)
             .await
             .unwrap();
         assert_eq!(count("/account/wizardsvault/listings"), 2);
+        assert_eq!(count("/wizardsvault"), 1);
 
         // 5. Invalid listing_type fails cleanly
         let err = client
@@ -5261,7 +5378,29 @@ mod tests {
             1
         );
 
-        // 3. Key missing 'progression' degrades gracefully to public rotation
+        // 3. force_refresh refreshes caller's account progress without bypassing shared public category 88 cache
+        let _ = client
+            .get_daily_fractals(Some("api-key-frac"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *req_counts
+                .lock()
+                .unwrap()
+                .get("/account/achievements")
+                .unwrap_or(&0),
+            2
+        );
+        assert_eq!(
+            *req_counts
+                .lock()
+                .unwrap()
+                .get("/achievements/categories/88")
+                .unwrap_or(&0),
+            1
+        );
+
+        // 4. Key missing 'progression' degrades gracefully to public rotation
         allow_progression.store(false, Ordering::SeqCst);
         let degraded = client
             .get_daily_fractals(Some("api-key-no-prog"), true)
@@ -5280,7 +5419,7 @@ mod tests {
                 .unwrap()
                 .get("/achievements/categories/88")
                 .unwrap_or(&0),
-            2
+            1
         );
     }
 
@@ -5505,5 +5644,411 @@ mod tests {
             .unwrap();
         assert_eq!(tier_match["tracks"].as_array().unwrap().len(), 1);
         assert_eq!(tier_match["tracks"][0]["name"], "Fractal Attunement");
+
+        // 4. Expansion abbreviations ("hot", "eod") and combined region + query filters work
+        let hot_abbr = client
+            .get_masteries("api-key-m", Some("hot"), Some("gliding"), false)
+            .await
+            .unwrap();
+        assert_eq!(hot_abbr["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(hot_abbr["tracks"][0]["name"], "Gliding");
+
+        let eod_abbr = client
+            .get_masteries("api-key-m", Some("eod"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(eod_abbr["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(eod_abbr["tracks"][0]["name"], "Jade Bots");
+    }
+
+    #[test]
+    fn test_secs_until_next_utc_midnight() {
+        let near_midnight = chrono::DateTime::parse_from_rfc3339("2026-12-13T23:59:30Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(secs_until_next_utc_midnight(near_midnight), 30);
+
+        let exact_midnight = chrono::DateTime::parse_from_rfc3339("2026-12-13T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(secs_until_next_utc_midnight(exact_midnight), 86_400);
+    }
+
+    #[tokio::test]
+    async fn test_wizards_vault_partial_and_total_upstream_failures() {
+        let fail_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_all_clone = fail_all.clone();
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+
+        let client = Gw2Client::with_mock_responder(cache, move |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-wv-err",
+                "name": "wv-err",
+                "permissions": ["account", "progression"]
+            })),
+            "/wizardsvault" => Err(CoreError::ApiError {
+                status: 503,
+                message: "season outage".into(),
+            }),
+            "/account/wizardsvault/daily" => {
+                if fail_all_clone.load(Ordering::SeqCst) {
+                    Err(CoreError::ApiError {
+                        status: 503,
+                        message: "daily outage".into(),
+                    })
+                } else {
+                    Ok(serde_json::json!({
+                        "meta_progress_current": 2,
+                        "meta_progress_complete": 4,
+                        "meta_reward_astral": 20,
+                        "meta_reward_claimed": false,
+                        "objectives": []
+                    }))
+                }
+            }
+            "/account/wizardsvault/weekly"
+            | "/account/wizardsvault/special"
+            | "/account/wizardsvault/listings" => Err(CoreError::ApiError {
+                status: 503,
+                message: "track outage".into(),
+            }),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        // 1. Partial failure returns Ok with explicit `errors` map
+        let partial = client
+            .get_wizards_vault("api-key-err", true, None, false, false)
+            .await
+            .unwrap();
+        assert!(partial["daily"].is_object());
+        assert!(partial["weekly"].is_null());
+        assert!(partial["listings"].is_null());
+        let errs = partial["errors"].as_object().unwrap();
+        assert!(errs.contains_key("season"));
+        assert!(errs.contains_key("weekly"));
+        assert!(errs.contains_key("special"));
+        assert!(errs.contains_key("listings"));
+
+        // 2. Total failure across all account endpoints returns Err instead of Ok(all nulls)
+        fail_all.store(true, Ordering::SeqCst);
+        let err = client
+            .get_wizards_vault("api-key-err", true, None, false, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::ApiError { status: 503, .. }));
+    }
+
+    #[tokio::test]
+    async fn test_daily_fractals_edge_cases_and_dedup() {
+        let account_calls = Arc::new(AtomicUsize::new(0));
+        let acct_clone = account_calls.clone();
+        let fail_achs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = fail_achs.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| match path {
+            "/achievements/categories/88" => Ok(serde_json::json!({
+                "id": 88,
+                "name": "Daily Fractals",
+                "description": "",
+                // Duplicate 3063 + non-standard achievement 9999
+                "achievements": [3063, 3063, 9999]
+            })),
+            p if p.starts_with("/achievements?ids=") => Ok(serde_json::json!([
+                {
+                    "id": 3063,
+                    "name": "Daily Tier 1 Chaos",
+                    "requirement": "Complete Chaos."
+                },
+                {
+                    "id": 9999,
+                    "name": "Bonus Fractal Event",
+                    "requirement": "Special bonus."
+                }
+            ])),
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-prog-only",
+                "name": "prog-only",
+                "permissions": ["progression"]
+            })),
+            "/account/achievements" => {
+                if fail_clone.load(Ordering::SeqCst) {
+                    Err(CoreError::ApiError {
+                        status: 503,
+                        message: "ach outage".into(),
+                    })
+                } else {
+                    Ok(serde_json::json!([{"id": 3063, "done": true}]))
+                }
+            }
+            "/account" => {
+                acct_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({"id": "a", "name": "n", "fractal_level": 50}))
+            }
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        // 1. Key with `progression` but NOT `account` skips `/account`, deduplicates 3063, puts 9999 in other_achievements
+        let res = client
+            .get_daily_fractals(Some("api-key-prog-only"), false)
+            .await
+            .unwrap();
+        assert_eq!(res["account_progress_included"], true);
+        assert!(res["account_fractal_level"].is_null());
+        assert_eq!(account_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(res["daily_fractals"][0]["tiers"].as_array().unwrap().len(), 1);
+        assert_eq!(res["other_achievements"].as_array().unwrap().len(), 1);
+        assert_eq!(res["other_achievements"][0]["achievement_id"], 9999);
+
+        // 2. Whitespace-only API key treated as public call
+        let ws = client.get_daily_fractals(Some("   "), false).await.unwrap();
+        assert_eq!(ws["account_progress_included"], false);
+        assert!(ws.get("account_progress_note").is_none());
+
+        // 3. `/account/achievements` failure degrades with `account_progress_note`
+        fail_achs.store(true, Ordering::SeqCst);
+        let degraded = client
+            .get_daily_fractals(Some("api-key-prog-only"), true)
+            .await
+            .unwrap();
+        assert_eq!(degraded["account_progress_included"], false);
+        assert!(
+            degraded["account_progress_note"]
+                .as_str()
+                .unwrap()
+                .contains("Could not load account completion status")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_daily_weekly_progress_edge_cases_and_errors() {
+        let req_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let counts_clone = req_counts.clone();
+        let fail_wb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_wb_clone = fail_wb.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            *counts_clone
+                .lock()
+                .unwrap()
+                .entry(path.to_string())
+                .or_insert(0) += 1;
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-dw-edge",
+                    "name": "dw-edge",
+                    "permissions": ["account", "progression"]
+                })),
+                "/worldbosses" => Ok(serde_json::json!(["megadestroyer"])),
+                "/account/worldbosses" => {
+                    if fail_wb_clone.load(Ordering::SeqCst) {
+                        Err(CoreError::ApiError {
+                            status: 503,
+                            message: "wb outage".into(),
+                        })
+                    } else {
+                        Ok(serde_json::json!(["megadestroyer", "new_unlisted_boss"]))
+                    }
+                }
+                "/raids?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": "forsaken_thicket",
+                        "wings": [
+                            {
+                                "id": "spirit_vale",
+                                "events": [{"id": "vale_guardian", "type": "Boss"}]
+                            }
+                        ]
+                    }
+                ])),
+                "/account/raids" => {
+                    Ok(serde_json::json!(["vale_guardian", "future_wing_boss"]))
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let count = |path: &str| -> usize {
+            *req_counts.lock().unwrap().get(path).unwrap_or(&0)
+        };
+
+        // 1. Space-separated category works, unlisted completed boss/raid keep totals invariant
+        let res = client
+            .get_daily_weekly_progress("api-key-dw-e", &["world bosses", "raids"], false)
+            .await
+            .unwrap();
+        assert_eq!(res["world_bosses"]["completed_count"], 2);
+        assert_eq!(res["world_bosses"]["total_count"], 2);
+        assert_eq!(res["raids"]["completed_encounters_count"], 2);
+        assert_eq!(res["raids"]["total_encounters_count"], 2);
+        assert_eq!(
+            res["raids"]["unlisted_completed"],
+            serde_json::json!(["future_wing_boss"])
+        );
+
+        // 2. force_refresh refreshes account endpoints while static catalogs stay cached
+        let _ = client
+            .get_daily_weekly_progress("api-key-dw-e", &["world bosses"], true)
+            .await
+            .unwrap();
+        assert_eq!(count("/account/worldbosses"), 2);
+        assert_eq!(count("/worldbosses"), 1);
+
+        // 3. Partial failure reports `errors` map; total failure returns Err
+        fail_wb.store(true, Ordering::SeqCst);
+        let partial = client
+            .get_daily_weekly_progress("api-key-dw-e", &["worldbosses", "raids"], true)
+            .await
+            .unwrap();
+        assert!(partial["world_bosses"].is_null());
+        assert!(partial["raids"].is_object());
+        assert!(partial["errors"]["world_bosses"].is_string());
+
+        let total_err = client
+            .get_daily_weekly_progress("api-key-dw-e", &["worldbosses"], true)
+            .await
+            .unwrap_err();
+        assert!(matches!(total_err, CoreError::ApiError { status: 503, .. }));
+
+        // 4. Empty string & too-many categories rejected
+        assert!(
+            client
+                .get_daily_weekly_progress("api-key-dw-e", &[""], false)
+                .await
+                .is_err()
+        );
+        let too_many = vec!["raids"; MAX_DAILY_WEEKLY_CATEGORIES_INPUT + 1];
+        assert!(
+            client
+                .get_daily_weekly_progress("api-key-dw-e", &too_many, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Too many category filters")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_masteries_edge_cases_and_points_fallback() {
+        let req_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let counts_clone = req_counts.clone();
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            *counts_clone
+                .lock()
+                .unwrap()
+                .entry(path.to_string())
+                .or_insert(0) += 1;
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-m-edge",
+                    "name": "m-edge",
+                    "permissions": ["account", "progression"]
+                })),
+                "/masteries?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": 10,
+                        "name": "Overflow Track",
+                        "order": 1,
+                        "region": "Tyria",
+                        "levels": [
+                            {"name": "Tier 1", "point_cost": 1},
+                            {"name": "Tier 2", "point_cost": 3}
+                        ]
+                    },
+                    {
+                        "id": 11,
+                        "name": "Empty Track",
+                        "order": 2,
+                        "region": "Tyria",
+                        "levels": []
+                    },
+                    {
+                        "id": 12,
+                        "name": "Unstarted Track",
+                        "order": 3,
+                        "region": "Tyria",
+                        "levels": [
+                            {"name": "First Tier", "point_cost": 2}
+                        ]
+                    }
+                ])),
+                "/account/masteries" => Ok(serde_json::json!([
+                    {"id": 10, "level": 99},
+                    {"id": 11, "level": 0}
+                ])),
+                "/account/mastery/points" => Err(CoreError::ApiError {
+                    status: 503,
+                    message: "points outage".into(),
+                }),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let res = client
+            .get_masteries("api-key-m-edge", None, None, false)
+            .await
+            .unwrap();
+        assert!(res["mastery_points"].is_null());
+        assert!(
+            res["mastery_points_note"]
+                .as_str()
+                .unwrap()
+                .contains("Could not load mastery point balances")
+        );
+
+        let tracks = res["tracks"].as_array().unwrap();
+        // level: 99 clamped to max_levels = 2
+        assert_eq!(tracks[0]["unlocked_levels"], 2);
+        assert_eq!(tracks[0]["completed"], true);
+        assert!(tracks[0]["next_locked_tier_point_cost"].is_null());
+        // empty levels track is not marked completed and clamped to 0
+        assert_eq!(tracks[1]["unlocked_levels"], 0);
+        assert_eq!(tracks[1]["completed"], false);
+        // unstarted track exposes next_locked_tier_point_cost
+        assert_eq!(tracks[2]["next_locked_tier"], "First Tier");
+        assert_eq!(tracks[2]["next_locked_tier_point_cost"], 2);
+
+        // force_refresh refreshes /account/masteries but keeps /masteries?ids=all cached
+        let _ = client
+            .get_masteries("api-key-m-edge", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *req_counts
+                .lock()
+                .unwrap()
+                .get("/account/masteries")
+                .unwrap_or(&0),
+            2
+        );
+        assert_eq!(
+            *req_counts
+                .lock()
+                .unwrap()
+                .get("/masteries?ids=all")
+                .unwrap_or(&0),
+            1
+        );
     }
 }

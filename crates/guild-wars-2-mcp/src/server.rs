@@ -27,6 +27,14 @@ where
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
+fn deserialize_null_vec_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct RefreshArgs {
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
@@ -127,7 +135,7 @@ pub struct WizardsVaultArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct DailyWeeklyProgressArgs {
     /// Optional subset of reset trackers to fetch: "worldbosses", "mapchests", "dailycrafting", "dungeons", "raids". Leave empty for all 5.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
     pub categories: Vec<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
@@ -677,6 +685,38 @@ mod tests {
         assert!(!ach_props.contains_key("query"));
         let ach_required = ach_schema["required"].as_array().unwrap();
         assert!(ach_required.iter().any(|v| v == "queries"));
+
+        // get_daily_weekly_progress: optional `categories: Vec<String>`
+        let dw_schema = schema_for("get_daily_weekly_progress");
+        let dw_props = dw_schema["properties"].as_object().unwrap();
+        assert_eq!(dw_props["categories"]["type"], "array");
+        let dw_required = dw_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(dw_required.is_empty());
+
+        // get_wizards_vault, get_daily_fractals, get_masteries: all args optional
+        for tool_name in ["get_wizards_vault", "get_daily_fractals", "get_masteries"] {
+            let schema = schema_for(tool_name);
+            let required = schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                required.is_empty(),
+                "{tool_name} should have no required arguments"
+            );
+        }
+        let wv_props = schema_for("get_wizards_vault")["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(wv_props["include_listings"]["type"], "boolean");
+        assert_eq!(wv_props["only_available"]["type"], "boolean");
+        assert!(wv_props.contains_key("listing_type"));
     }
 
     #[test]
@@ -750,6 +790,11 @@ mod tests {
         .unwrap();
         assert_eq!(dw_args.categories, vec!["worldbosses", "raids"]);
         assert!(dw_args.force_refresh);
+
+        let dw_nulls: DailyWeeklyProgressArgs =
+            serde_json::from_str(r#"{"categories":null,"force_refresh":null}"#).unwrap();
+        assert!(dw_nulls.categories.is_empty());
+        assert!(!dw_nulls.force_refresh);
 
         let mastery_args: MasteriesArgs = serde_json::from_str(
             r#"{"region":"Maguuma","query":"gliding","force_refresh":null}"#,
