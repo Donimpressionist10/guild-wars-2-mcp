@@ -1605,58 +1605,109 @@ fn filter_wallet_entries<S: AsRef<str>>(
     out
 }
 
+fn build_owned_item_match(
+    item_id: u64,
+    loc_map: &BTreeMap<String, u64>,
+    info: Option<&ItemInfo>,
+) -> OwnedItemMatch {
+    let name = info
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| format!("Unknown Item #{item_id}"));
+    let total_count: u64 = loc_map.values().sum();
+    let locations = loc_map
+        .iter()
+        .map(|(location, &count)| OwnedItemLocation {
+            location: location.clone(),
+            count,
+        })
+        .collect();
+
+    OwnedItemMatch {
+        item_id,
+        name,
+        rarity: info.map(|i| i.rarity.clone()).unwrap_or_default(),
+        item_type: info.map(|i| i.item_type.clone()).unwrap_or_default(),
+        total_count,
+        locations,
+    }
+}
+
+struct IndexedOwnedItem<'a> {
+    item_id: u64,
+    loc_map: &'a BTreeMap<String, u64>,
+    info: Option<&'a ItemInfo>,
+    lower_name: String,
+}
+
 fn match_owned_items_batch<S: AsRef<str>>(
     counts: &HashMap<u64, BTreeMap<String, u64>>,
     items_map: &HashMap<u64, ItemInfo>,
     queries: &[S],
 ) -> Vec<OwnedItemQueryResult> {
+    let has_text_queries = queries
+        .iter()
+        .any(|q| q.as_ref().trim().parse::<u64>().is_err());
+
+    // Precompute lowercased item names once across all text queries so we avoid
+    // O(|Q| * |C|) string allocations on accounts with thousands of owned items.
+    let indexed_items: Vec<IndexedOwnedItem<'_>> = if has_text_queries {
+        counts
+            .iter()
+            .map(|(&item_id, loc_map)| {
+                let info = items_map.get(&item_id);
+                let lower_name = info
+                    .map(|i| i.name.to_lowercase())
+                    .unwrap_or_else(|| format!("unknown item #{item_id}"));
+                IndexedOwnedItem {
+                    item_id,
+                    loc_map,
+                    info,
+                    lower_name,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     queries
         .iter()
         .map(|raw_query| {
             let query = raw_query.as_ref().to_string();
             let trimmed = query.trim();
-            let numeric_id = trimmed.parse::<u64>().ok();
-            let needle = trimmed.to_lowercase();
 
-            let mut matches = Vec::new();
-            for (&item_id, loc_map) in counts {
-                let info = items_map.get(&item_id);
-                let name = info
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| format!("Unknown Item #{item_id}"));
-
-                let is_match = if let Some(target_id) = numeric_id {
-                    item_id == target_id
-                } else if needle.is_empty() {
-                    true
-                } else {
-                    name.to_lowercase().contains(&needle)
-                };
-
-                if !is_match {
-                    continue;
-                }
-
-                let total_count: u64 = loc_map.values().sum();
-                let locations = loc_map
-                    .iter()
-                    .map(|(location, &count)| OwnedItemLocation {
-                        location: location.clone(),
-                        count,
+            let mut matches = if let Ok(target_id) = trimmed.parse::<u64>() {
+                counts
+                    .get(&target_id)
+                    .map(|loc_map| {
+                        vec![build_owned_item_match(
+                            target_id,
+                            loc_map,
+                            items_map.get(&target_id),
+                        )]
                     })
-                    .collect();
+                    .unwrap_or_default()
+            } else {
+                let needle = trimmed.to_lowercase();
+                let mut matched = Vec::new();
+                for entry in &indexed_items {
+                    if needle.is_empty() || entry.lower_name.contains(&needle) {
+                        matched.push(build_owned_item_match(
+                            entry.item_id,
+                            entry.loc_map,
+                            entry.info,
+                        ));
+                    }
+                }
+                matched
+            };
 
-                matches.push(OwnedItemMatch {
-                    item_id,
-                    name,
-                    rarity: info.map(|i| i.rarity.clone()).unwrap_or_default(),
-                    item_type: info.map(|i| i.item_type.clone()).unwrap_or_default(),
-                    total_count,
-                    locations,
-                });
-            }
-
-            matches.sort_by(|a, b| b.total_count.cmp(&a.total_count).then(a.name.cmp(&b.name)));
+            matches.sort_by(|a, b| {
+                b.total_count
+                    .cmp(&a.total_count)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.item_id.cmp(&b.item_id))
+            });
             matches.truncate(40);
             let match_count = matches.len();
             OwnedItemQueryResult {
@@ -2603,6 +2654,15 @@ mod tests {
         assert_eq!(results[2].query, "nonexistent");
         assert_eq!(results[2].match_count, 0);
         assert!(results[2].matches.is_empty());
+
+        // Tie-breaker: items with equal count and exact same name are sorted deterministically by item_id
+        counts.entry(50002).or_default().insert("Bank".into(), 10);
+        counts.entry(50001).or_default().insert("Bank".into(), 10);
+        items_map.insert(50002, mock_item(50002, "Duplicate Trophy"));
+        items_map.insert(50001, mock_item(50001, "Duplicate Trophy"));
+        let tied = match_owned_items_batch(&counts, &items_map, &["duplicate trophy"]);
+        let tied_ids: Vec<u64> = tied[0].matches.iter().map(|m| m.item_id).collect();
+        assert_eq!(tied_ids, vec![50001, 50002]);
     }
 
     #[test]
@@ -2877,6 +2937,145 @@ mod tests {
                 .filter(|p| p.as_str() == "/account/achievements")
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_numeric_fast_paths_and_achievement_404() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-2",
+                    "name": "test",
+                    "permissions": ["inventories", "characters", "progression"]
+                })),
+                "/account/bank" => Ok(serde_json::json!([{"id": 19721, "count": 50}])),
+                "/account/materials" => Ok(serde_json::json!([
+                    {"id": 19721, "category": 5, "count": 200},
+                    {"id": 19976, "category": 5, "count": 30}
+                ])),
+                "/account/inventory" => Ok(serde_json::json!([])),
+                "/characters?ids=all" => Ok(serde_json::json!([{
+                    "name": "Gunnar",
+                    "race": "Norn",
+                    "gender": "Male",
+                    "profession": "Guardian",
+                    "level": 80,
+                    "bags": [{
+                        "id": 8932,
+                        "size": 20,
+                        "inventory": [{"id": 19976, "count": 5}]
+                    }]
+                }])),
+                p if p.starts_with("/items?ids=") => {
+                    Ok(serde_json::to_value(mock_items_for_path(p)).unwrap())
+                }
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 100, "current": 2, "max": 5, "done": false, "bits": [0, 1]},
+                    {"id": 200, "current": 1, "max": 1, "done": true, "bits": []}
+                ])),
+                p if p.starts_with("/achievements?ids=") => {
+                    let defs: Vec<serde_json::Value> = p
+                        .strip_prefix("/achievements?ids=")
+                        .unwrap_or("")
+                        .split(',')
+                        .filter_map(|id| id.parse::<u64>().ok())
+                        .filter_map(|id| match id {
+                            100 => Some(serde_json::json!({
+                                "id": 100,
+                                "name": "Fractal Initiate",
+                                "description": "Fractals",
+                                "requirement": "Do 5",
+                                "bits": []
+                            })),
+                            300 => Some(serde_json::json!({
+                                "id": 300,
+                                "name": "World Boss Slayer",
+                                "description": "Bosses",
+                                "requirement": "Defeat bosses",
+                                "bits": []
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if defs.is_empty() {
+                        Err(CoreError::ApiError {
+                            status: 404,
+                            message: "all ids provided are invalid".into(),
+                        })
+                    } else {
+                        Ok(serde_json::Value::Array(defs))
+                    }
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Purely numeric search_owned_items resolves only requested owned IDs (skips unrequested 19721)
+        let owned = client
+            .search_owned_items("test-key", &["19976", "46738"], true)
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 2);
+        assert_eq!(owned[0].match_count, 1);
+        assert_eq!(owned[0].matches[0].item_id, 19976);
+        assert_eq!(owned[0].matches[0].total_count, 35);
+        assert_eq!(owned[1].match_count, 0);
+        let item_paths: Vec<String> = req_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/items?ids="))
+            .cloned()
+            .collect();
+        assert_eq!(item_paths, vec!["/items?ids=19976"]);
+
+        // 2. Purely numeric search_achievements skips resolving tracked achievement 200
+        let achs = client
+            .search_achievements("test-key", &["100", "300"])
+            .await
+            .unwrap();
+        assert_eq!(achs.len(), 2);
+        assert_eq!(achs[0].matches[0]["id"], 100);
+        assert_eq!(achs[0].matches[0]["current"], 2);
+        assert_eq!(achs[1].matches[0]["id"], 300);
+        assert_eq!(achs[1].matches[0]["done"], false);
+        let ach_paths: Vec<String> = req_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/achievements?ids="))
+            .cloned()
+            .collect();
+        assert_eq!(ach_paths, vec!["/achievements?ids=100,300"]);
+
+        // 3. All-invalid numeric achievement chunk hits the 404 branch and returns empty matches gracefully
+        let invalid = client
+            .search_achievements("test-key", &["999998", "999999"])
+            .await
+            .unwrap();
+        assert_eq!(invalid.len(), 2);
+        assert_eq!(invalid[0].query, "999998");
+        assert_eq!(invalid[0].match_count, 0);
+        assert!(invalid[0].matches.is_empty());
+        assert_eq!(invalid[1].query, "999999");
+        assert_eq!(invalid[1].match_count, 0);
+        assert!(invalid[1].matches.is_empty());
+        assert!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "/achievements?ids=999998,999999")
         );
     }
 }
