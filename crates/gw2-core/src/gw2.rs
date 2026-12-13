@@ -91,12 +91,17 @@ impl RateLimiter {
     }
 }
 
+#[cfg(test)]
+type MockResponder = Arc<dyn Fn(&str) -> Result<serde_json::Value> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Gw2Client {
     http: Client,
     cache: CacheStore,
     limiter: Arc<Mutex<RateLimiter>>,
     base_url: String,
+    #[cfg(test)]
+    mock_responder: Option<MockResponder>,
 }
 
 // === Official GW2 API Models ===
@@ -394,6 +399,20 @@ pub struct OwnedItemMatch {
     pub locations: Vec<OwnedItemLocation>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnedItemQueryResult {
+    pub query: String,
+    pub match_count: usize,
+    pub matches: Vec<OwnedItemMatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementQueryResult {
+    pub query: String,
+    pub match_count: usize,
+    pub matches: Vec<serde_json::Value>,
+}
+
 impl Gw2Client {
     pub fn new(cache: CacheStore) -> Result<Self> {
         Self::with_base_url(cache, GW2_API_BASE)
@@ -411,7 +430,19 @@ impl Gw2Client {
             cache,
             limiter: Arc::new(Mutex::new(RateLimiter::new(150.0, 4.5))),
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            #[cfg(test)]
+            mock_responder: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_mock_responder<F>(cache: CacheStore, responder: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Result<serde_json::Value> + Send + Sync + 'static,
+    {
+        let mut client = Self::new(cache)?;
+        client.mock_responder = Some(Arc::new(responder));
+        Ok(client)
     }
 
     pub fn cache(&self) -> &CacheStore {
@@ -433,6 +464,12 @@ impl Gw2Client {
         path: &str,
         api_key: Option<&str>,
     ) -> Result<T> {
+        #[cfg(test)]
+        if let Some(ref responder) = self.mock_responder {
+            let val = responder(path)?;
+            return Ok(serde_json::from_value(val)?);
+        }
+
         self.acquire_rate_limit().await;
         let url = format!("{}{path}", self.base_url);
         let mut req = self.http.get(&url);
@@ -515,10 +552,10 @@ impl Gw2Client {
         Ok(list.into_iter().map(|c| (c.id, c)).collect())
     }
 
-    pub async fn get_wallet(
+    pub async fn get_wallet<S: AsRef<str>>(
         &self,
         api_key: &str,
-        filter: Option<&str>,
+        filters: &[S],
     ) -> Result<Vec<serde_json::Value>> {
         self.ensure_permission(api_key, "wallet").await?;
         let (wallet, currencies) = tokio::try_join!(
@@ -526,37 +563,7 @@ impl Gw2Client {
             self.get_currencies_map()
         )?;
 
-        let needle = filter.map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
-        let mut out = Vec::new();
-        for entry in wallet {
-            if entry.value == 0 && needle.is_none() {
-                continue;
-            }
-            let name = currencies
-                .get(&entry.id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("Currency #{}", entry.id));
-
-            if let Some(ref q) = needle {
-                if !name.to_lowercase().contains(q) {
-                    continue;
-                }
-            }
-
-            let formatted = if entry.id == 1 {
-                format_coins(entry.value as i64)
-            } else {
-                entry.value.to_string()
-            };
-
-            out.push(serde_json::json!({
-                "id": entry.id,
-                "name": name,
-                "amount": entry.value,
-                "formatted": formatted,
-            }));
-        }
-        Ok(out)
+        Ok(filter_wallet_entries(&wallet, &currencies, filters))
     }
 
     /// Resolve item definitions by IDs using SQLite cache + batched `/v2/items?ids=...`.
@@ -802,13 +809,18 @@ impl Gw2Client {
         Ok(report)
     }
 
-    /// Search bank, material storage, shared inventory, and character bags for items matching `query`.
-    pub async fn search_owned_items(
+    /// Search bank, material storage, shared inventory, and character bags for items matching each query in `queries`.
+    /// Fetches account storage once and returns grouped matches per query.
+    pub async fn search_owned_items<S: AsRef<str>>(
         &self,
         api_key: &str,
-        query: &str,
+        queries: &[S],
         include_characters: bool,
-    ) -> Result<Vec<OwnedItemMatch>> {
+    ) -> Result<Vec<OwnedItemQueryResult>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let token = self.ensure_permission(api_key, "inventories").await?;
         let has_characters = token.permissions.iter().any(|p| p == "characters");
 
@@ -851,71 +863,41 @@ impl Gw2Client {
             }
         }
 
-        if include_characters && has_characters {
-            if let Ok(chars) = self
+        if include_characters
+            && has_characters
+            && let Ok(chars) = self
                 .get_json::<Vec<CharacterFull>>("/characters?ids=all", Some(api_key))
                 .await
-            {
-                for ch in chars {
-                    let loc = format!("Character: {}", ch.name);
-                    for bag in ch.bags.into_iter().flatten() {
-                        for slot in bag.inventory.into_iter().flatten() {
-                            *counts
-                                .entry(slot.id)
-                                .or_default()
-                                .entry(loc.clone())
-                                .or_insert(0) += slot.count;
-                        }
+        {
+            for ch in chars {
+                let loc = format!("Character: {}", ch.name);
+                for bag in ch.bags.into_iter().flatten() {
+                    for slot in bag.inventory.into_iter().flatten() {
+                        *counts
+                            .entry(slot.id)
+                            .or_default()
+                            .entry(loc.clone())
+                            .or_insert(0) += slot.count;
                     }
                 }
             }
         }
 
-        let all_ids: Vec<u64> = counts.keys().copied().collect();
-        let items_map = self.get_items_by_ids(&all_ids).await?;
+        let all_numeric: Option<HashSet<u64>> = queries
+            .iter()
+            .map(|q| q.as_ref().trim().parse::<u64>().ok())
+            .collect();
+        let ids_to_resolve: Vec<u64> = match &all_numeric {
+            Some(target_ids) => counts
+                .keys()
+                .copied()
+                .filter(|id| target_ids.contains(id))
+                .collect(),
+            None => counts.keys().copied().collect(),
+        };
+        let items_map = self.get_items_by_ids(&ids_to_resolve).await?;
 
-        let trimmed = query.trim();
-        let numeric_id = trimmed.parse::<u64>().ok();
-        let needle = trimmed.to_lowercase();
-
-        let mut matches = Vec::new();
-        for (item_id, loc_map) in counts {
-            let info = items_map.get(&item_id);
-            let name = info
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| format!("Unknown Item #{item_id}"));
-
-            let is_match = if let Some(target_id) = numeric_id {
-                item_id == target_id
-            } else if needle.is_empty() {
-                true
-            } else {
-                name.to_lowercase().contains(&needle)
-            };
-
-            if !is_match {
-                continue;
-            }
-
-            let total_count: u64 = loc_map.values().sum();
-            let locations = loc_map
-                .into_iter()
-                .map(|(location, count)| OwnedItemLocation { location, count })
-                .collect();
-
-            matches.push(OwnedItemMatch {
-                item_id,
-                name,
-                rarity: info.map(|i| i.rarity.clone()).unwrap_or_default(),
-                item_type: info.map(|i| i.item_type.clone()).unwrap_or_default(),
-                total_count,
-                locations,
-            });
-        }
-
-        matches.sort_by(|a, b| b.total_count.cmp(&a.total_count).then(a.name.cmp(&b.name)));
-        matches.truncate(40);
-        Ok(matches)
+        Ok(match_owned_items_batch(&counts, &items_map, queries))
     }
 
     pub async fn list_characters(&self, api_key: &str) -> Result<Vec<serde_json::Value>> {
@@ -1448,82 +1430,286 @@ impl Gw2Client {
         }
     }
 
-    /// Check account achievement progress by achievement IDs or name filter (against in-progress/completed achievements).
-    pub async fn search_achievements(
+    /// Check account achievement progress for one or more achievement IDs or name filters
+    /// (against in-progress/completed achievements). Fetches `/account/achievements` once and
+    /// returns grouped matches per query.
+    pub async fn search_achievements<S: AsRef<str>>(
         &self,
         api_key: &str,
-        query: &str,
-    ) -> Result<Vec<serde_json::Value>> {
+        queries: &[S],
+    ) -> Result<Vec<AchievementQueryResult>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+
         self.ensure_permission(api_key, "progression").await?;
         let acct_achs: Vec<AccountAchievement> =
             self.get_json("/account/achievements", Some(api_key)).await?;
         let progress_map: HashMap<u64, AccountAchievement> =
             acct_achs.into_iter().map(|a| (a.id, a)).collect();
 
-        let trimmed = query.trim();
-        if let Ok(id) = trimmed.parse::<u64>() {
-            let defs: Vec<AchievementDef> = self
-                .get_json(&format!("/achievements?ids={id}"), None)
-                .await?;
-            return Ok(defs
-                .into_iter()
-                .map(|def| format_achievement_status(&def, progress_map.get(&def.id)))
-                .collect());
-        }
+        let mut numeric_ids: Vec<u64> = Vec::new();
+        let mut numeric_seen: HashSet<u64> = HashSet::new();
+        let mut has_text_queries = false;
 
-        // Load cached achievement metadata for the user's tracked achievements (batched)
-        let needle = trimmed.to_lowercase();
-        let all_ids: Vec<u64> = progress_map.keys().copied().collect();
-        let mut results = Vec::new();
-
-        // Check in-memory/sqlite cache of achievement names first
-        let mut missing_ids = Vec::new();
-        let mut defs: Vec<AchievementDef> = Vec::new();
-        for id in &all_ids {
-            if let Some(d) = self
-                .cache
-                .get_json::<AchievementDef>("ach_def", &id.to_string())
-                .await?
-            {
-                defs.push(d);
+        for q in queries {
+            let trimmed = q.as_ref().trim();
+            if let Ok(id) = trimmed.parse::<u64>() {
+                if numeric_seen.insert(id) {
+                    numeric_ids.push(id);
+                }
             } else {
-                missing_ids.push(*id);
+                has_text_queries = true;
             }
         }
 
-        // Fetch up to 600 uncached achievement definitions per call so it stays responsive
-        for chunk in missing_ids.iter().take(600).collect::<Vec<_>>().chunks(200) {
-            let ids_param = chunk
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            if let Ok(fetched) = self
-                .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
-                .await
-            {
-                for d in fetched {
-                    let _ = self
-                        .cache
-                        .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
-                        .await;
-                    defs.push(d);
+        let mut defs_by_id: HashMap<u64, AchievementDef> = HashMap::new();
+
+        // Resolve explicitly requested numeric achievement IDs (cache + batched /achievements?ids=...)
+        if !numeric_ids.is_empty() {
+            let mut missing_numeric = Vec::new();
+            for id in &numeric_ids {
+                if let Some(d) = self
+                    .cache
+                    .get_json::<AchievementDef>("ach_def", &id.to_string())
+                    .await?
+                {
+                    defs_by_id.insert(d.id, d);
+                } else {
+                    missing_numeric.push(*id);
+                }
+            }
+
+            for chunk in missing_numeric.chunks(200) {
+                let ids_param = chunk
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                match self
+                    .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
+                    .await
+                {
+                    Ok(fetched) => {
+                        for d in fetched {
+                            let _ = self
+                                .cache
+                                .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
+                                .await;
+                            defs_by_id.insert(d.id, d);
+                        }
+                    }
+                    Err(CoreError::ApiError { status: 404, .. }) => {
+                        // All IDs in this chunk are invalid/non-existent; leave unmatched
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
 
-        for def in defs {
-            if def.name.to_lowercase().contains(&needle)
-                || def.description.to_lowercase().contains(&needle)
-                || def.requirement.to_lowercase().contains(&needle)
-            {
-                results.push(format_achievement_status(&def, progress_map.get(&def.id)));
+        // Load tracked account achievement definitions once if any text query is present
+        let mut tracked_defs: Vec<AchievementDef> = Vec::new();
+        if has_text_queries {
+            let mut all_ids: Vec<u64> = progress_map.keys().copied().collect();
+            all_ids.sort_unstable();
+
+            let mut missing_ids = Vec::new();
+            for id in &all_ids {
+                if let Some(d) = defs_by_id.get(id) {
+                    tracked_defs.push(d.clone());
+                } else if let Some(d) = self
+                    .cache
+                    .get_json::<AchievementDef>("ach_def", &id.to_string())
+                    .await?
+                {
+                    tracked_defs.push(d);
+                } else {
+                    missing_ids.push(*id);
+                }
+            }
+
+            // Fetch up to 600 uncached achievement definitions per call so it stays responsive
+            for chunk in missing_ids.iter().take(600).collect::<Vec<_>>().chunks(200) {
+                let ids_param = chunk
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if let Ok(fetched) = self
+                    .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
+                    .await
+                {
+                    for d in fetched {
+                        let _ = self
+                            .cache
+                            .set_json("ach_def", &d.id.to_string(), &d, STATIC_DEF_TTL_SECS * 7)
+                            .await;
+                        tracked_defs.push(d);
+                    }
+                }
+            }
+
+            tracked_defs.sort_by_key(|d| d.id);
+        }
+
+        Ok(match_achievements_batch(
+            &progress_map,
+            &defs_by_id,
+            &tracked_defs,
+            queries,
+        ))
+    }
+}
+
+fn filter_wallet_entries<S: AsRef<str>>(
+    wallet: &[WalletEntry],
+    currencies: &HashMap<u64, CurrencyInfo>,
+    filters: &[S],
+) -> Vec<serde_json::Value> {
+    let needles: Vec<String> = filters
+        .iter()
+        .map(|f| f.as_ref().trim().to_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for entry in wallet {
+        if entry.value == 0 && needles.is_empty() {
+            continue;
+        }
+        let name = currencies
+            .get(&entry.id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("Currency #{}", entry.id));
+
+        if !needles.is_empty() {
+            let lower_name = name.to_lowercase();
+            if !needles.iter().any(|q| lower_name.contains(q)) {
+                continue;
             }
         }
 
-        results.truncate(20);
-        Ok(results)
+        let formatted = if entry.id == 1 {
+            format_coins(entry.value as i64)
+        } else {
+            entry.value.to_string()
+        };
+
+        out.push(serde_json::json!({
+            "id": entry.id,
+            "name": name,
+            "amount": entry.value,
+            "formatted": formatted,
+        }));
     }
+    out
+}
+
+fn match_owned_items_batch<S: AsRef<str>>(
+    counts: &HashMap<u64, BTreeMap<String, u64>>,
+    items_map: &HashMap<u64, ItemInfo>,
+    queries: &[S],
+) -> Vec<OwnedItemQueryResult> {
+    queries
+        .iter()
+        .map(|raw_query| {
+            let query = raw_query.as_ref().to_string();
+            let trimmed = query.trim();
+            let numeric_id = trimmed.parse::<u64>().ok();
+            let needle = trimmed.to_lowercase();
+
+            let mut matches = Vec::new();
+            for (&item_id, loc_map) in counts {
+                let info = items_map.get(&item_id);
+                let name = info
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| format!("Unknown Item #{item_id}"));
+
+                let is_match = if let Some(target_id) = numeric_id {
+                    item_id == target_id
+                } else if needle.is_empty() {
+                    true
+                } else {
+                    name.to_lowercase().contains(&needle)
+                };
+
+                if !is_match {
+                    continue;
+                }
+
+                let total_count: u64 = loc_map.values().sum();
+                let locations = loc_map
+                    .iter()
+                    .map(|(location, &count)| OwnedItemLocation {
+                        location: location.clone(),
+                        count,
+                    })
+                    .collect();
+
+                matches.push(OwnedItemMatch {
+                    item_id,
+                    name,
+                    rarity: info.map(|i| i.rarity.clone()).unwrap_or_default(),
+                    item_type: info.map(|i| i.item_type.clone()).unwrap_or_default(),
+                    total_count,
+                    locations,
+                });
+            }
+
+            matches.sort_by(|a, b| b.total_count.cmp(&a.total_count).then(a.name.cmp(&b.name)));
+            matches.truncate(40);
+            let match_count = matches.len();
+            OwnedItemQueryResult {
+                query,
+                match_count,
+                matches,
+            }
+        })
+        .collect()
+}
+
+fn match_achievements_batch<S: AsRef<str>>(
+    progress_map: &HashMap<u64, AccountAchievement>,
+    defs_by_id: &HashMap<u64, AchievementDef>,
+    tracked_defs: &[AchievementDef],
+    queries: &[S],
+) -> Vec<AchievementQueryResult> {
+    queries
+        .iter()
+        .map(|raw_query| {
+            let query = raw_query.as_ref().to_string();
+            let trimmed = query.trim();
+
+            let matches = if let Ok(id) = trimmed.parse::<u64>() {
+                defs_by_id
+                    .get(&id)
+                    .map(|def| vec![format_achievement_status(def, progress_map.get(&def.id))])
+                    .unwrap_or_default()
+            } else {
+                let needle = trimmed.to_lowercase();
+                let mut matched = Vec::new();
+                for def in tracked_defs {
+                    if def.name.to_lowercase().contains(&needle)
+                        || def.description.to_lowercase().contains(&needle)
+                        || def.requirement.to_lowercase().contains(&needle)
+                    {
+                        matched.push(format_achievement_status(def, progress_map.get(&def.id)));
+                        if matched.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+                matched
+            };
+
+            let match_count = matches.len();
+            AchievementQueryResult {
+                query,
+                match_count,
+                matches,
+            }
+        })
+        .collect()
 }
 
 fn format_achievement_status(
@@ -2297,5 +2483,400 @@ mod tests {
         assert!(stopped.interrupted);
         assert_eq!(stopped.already_cached, 1);
         assert_eq!(stopped.fetched, 0);
+    }
+
+    #[test]
+    fn test_filter_wallet_entries_batch_and_empty() {
+        let mut currencies = HashMap::new();
+        currencies.insert(
+            1,
+            CurrencyInfo {
+                id: 1,
+                name: "Coin".into(),
+                description: String::new(),
+            },
+        );
+        currencies.insert(
+            2,
+            CurrencyInfo {
+                id: 2,
+                name: "Karma".into(),
+                description: String::new(),
+            },
+        );
+        currencies.insert(
+            63,
+            CurrencyInfo {
+                id: 63,
+                name: "Astral Acclaim".into(),
+                description: String::new(),
+            },
+        );
+        currencies.insert(
+            4,
+            CurrencyInfo {
+                id: 4,
+                name: "Gem".into(),
+                description: String::new(),
+            },
+        );
+
+        let wallet = vec![
+            WalletEntry {
+                id: 1,
+                value: 123_456,
+            },
+            WalletEntry {
+                id: 2,
+                value: 50_000,
+            },
+            WalletEntry { id: 63, value: 850 },
+            WalletEntry { id: 4, value: 0 },
+        ];
+
+        // Empty or whitespace-only filters return all non-zero currencies
+        let empty: &[&str] = &[];
+        let all_non_zero = filter_wallet_entries(&wallet, &currencies, empty);
+        assert_eq!(all_non_zero.len(), 3);
+        assert_eq!(all_non_zero[0]["name"], "Coin");
+        assert_eq!(all_non_zero[0]["formatted"], "12g 34s 56c");
+
+        let blank_only = filter_wallet_entries(&wallet, &currencies, &["   ", ""]);
+        assert_eq!(blank_only.len(), 3);
+
+        // Multiple filters match union without duplicates and include explicitly matched zero balances
+        let filtered =
+            filter_wallet_entries(&wallet, &currencies, &["karma", "astral", "acclaim", "gem"]);
+        let names: Vec<&str> = filtered
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Karma", "Astral Acclaim", "Gem"]);
+        assert_eq!(filtered[2]["amount"], 0);
+    }
+
+    #[test]
+    fn test_match_owned_items_batch_grouped_and_sorted() {
+        let mut counts: HashMap<u64, BTreeMap<String, u64>> = HashMap::new();
+        counts
+            .entry(19721)
+            .or_default()
+            .insert("Material Storage".into(), 250);
+        counts.entry(19721).or_default().insert("Bank".into(), 45);
+        counts
+            .entry(19976)
+            .or_default()
+            .insert("Material Storage".into(), 120);
+        counts
+            .entry(19977)
+            .or_default()
+            .insert("Character: Gunnar".into(), 10);
+
+        let mut items_map = HashMap::new();
+        items_map.insert(19721, mock_item(19721, "Glob of Ectoplasm"));
+        items_map.insert(19976, mock_item(19976, "Mystic Coin"));
+        items_map.insert(19977, mock_item(19977, "Mystic Clover"));
+
+        let results = match_owned_items_batch(
+            &counts,
+            &items_map,
+            &["mystic", "19721", "nonexistent"],
+        );
+        assert_eq!(results.len(), 3);
+
+        // Query 1: "mystic" matches Mystic Coin (120) then Mystic Clover (10) sorted by count desc
+        assert_eq!(results[0].query, "mystic");
+        assert_eq!(results[0].match_count, 2);
+        assert_eq!(results[0].matches[0].item_id, 19976);
+        assert_eq!(results[0].matches[0].total_count, 120);
+        assert_eq!(results[0].matches[1].item_id, 19977);
+        assert_eq!(results[0].matches[1].total_count, 10);
+
+        // Query 2: "19721" matches exact ID with aggregated locations
+        assert_eq!(results[1].query, "19721");
+        assert_eq!(results[1].match_count, 1);
+        assert_eq!(results[1].matches[0].name, "Glob of Ectoplasm");
+        assert_eq!(results[1].matches[0].total_count, 295);
+        assert_eq!(results[1].matches[0].locations.len(), 2);
+
+        // Query 3: "nonexistent" yields empty group
+        assert_eq!(results[2].query, "nonexistent");
+        assert_eq!(results[2].match_count, 0);
+        assert!(results[2].matches.is_empty());
+    }
+
+    #[test]
+    fn test_match_achievements_batch_mixed_id_and_text() {
+        let mut progress_map = HashMap::new();
+        progress_map.insert(
+            100,
+            AccountAchievement {
+                id: 100,
+                current: Some(3),
+                max: Some(5),
+                done: false,
+                bits: vec![0, 1, 2],
+            },
+        );
+        progress_map.insert(
+            200,
+            AccountAchievement {
+                id: 200,
+                current: Some(1),
+                max: Some(1),
+                done: true,
+                bits: vec![],
+            },
+        );
+
+        let def_100 = AchievementDef {
+            id: 100,
+            name: "Fractal Initiate".into(),
+            description: "Complete fractal scales.".into(),
+            requirement: "Complete 5 fractals.".into(),
+            locked_text: String::new(),
+            bits: vec![
+                serde_json::json!({"type": "Text"}),
+                serde_json::json!({"type": "Text"}),
+                serde_json::json!({"type": "Text"}),
+                serde_json::json!({"type": "Text"}),
+                serde_json::json!({"type": "Text"}),
+            ],
+        };
+        let def_200 = AchievementDef {
+            id: 200,
+            name: "Legendary Crafter".into(),
+            description: "Forge a legendary weapon.".into(),
+            requirement: "Bind a legendary weapon.".into(),
+            locked_text: String::new(),
+            bits: vec![],
+        };
+        let def_300 = AchievementDef {
+            id: 300,
+            name: "Untracked Fractal Master".into(),
+            description: "Not started yet.".into(),
+            requirement: String::new(),
+            locked_text: String::new(),
+            bits: vec![],
+        };
+
+        let mut defs_by_id = HashMap::new();
+        defs_by_id.insert(100, def_100.clone());
+        defs_by_id.insert(300, def_300);
+
+        let tracked_defs = vec![def_100, def_200];
+
+        let results = match_achievements_batch(
+            &progress_map,
+            &defs_by_id,
+            &tracked_defs,
+            &["100", "300", "999999", "fractal", "legendary"],
+        );
+        assert_eq!(results.len(), 5);
+
+        // Numeric tracked ID
+        assert_eq!(results[0].query, "100");
+        assert_eq!(results[0].match_count, 1);
+        assert_eq!(results[0].matches[0]["done"], false);
+        assert_eq!(results[0].matches[0]["completed_bits_count"], 3);
+        assert_eq!(results[0].matches[0]["total_bits_count"], 5);
+
+        // Numeric untracked ID still resolves definition with done = false
+        assert_eq!(results[1].query, "300");
+        assert_eq!(results[1].match_count, 1);
+        assert_eq!(results[1].matches[0]["name"], "Untracked Fractal Master");
+        assert_eq!(results[1].matches[0]["done"], false);
+        assert!(results[1].matches[0]["current"].is_null());
+
+        // Missing numeric ID yields 0 matches
+        assert_eq!(results[2].query, "999999");
+        assert_eq!(results[2].match_count, 0);
+
+        // Text query matches only tracked achievements (not untracked def 300)
+        assert_eq!(results[3].query, "fractal");
+        assert_eq!(results[3].match_count, 1);
+        assert_eq!(results[3].matches[0]["id"], 100);
+
+        // Second text query matches tracked achievement 200
+        assert_eq!(results[4].query, "legendary");
+        assert_eq!(results[4].match_count, 1);
+        assert_eq!(results[4].matches[0]["id"], 200);
+        assert_eq!(results[4].matches[0]["done"], true);
+    }
+
+    #[tokio::test]
+    async fn test_batch_queries_empty_input_short_circuit() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_base_url(cache, "http://127.0.0.1:1").unwrap();
+
+        let empty: &[&str] = &[];
+        let owned = client
+            .search_owned_items("fake-key", empty, true)
+            .await
+            .unwrap();
+        assert!(owned.is_empty());
+
+        let achievements = client.search_achievements("fake-key", empty).await.unwrap();
+        assert!(achievements.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_batch_methods_fetch_account_endpoints_once() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-1",
+                    "name": "test",
+                    "permissions": ["account", "wallet", "inventories", "characters", "progression"]
+                })),
+                "/account/wallet" => Ok(serde_json::json!([
+                    {"id": 1, "value": 250_000},
+                    {"id": 2, "value": 12_000},
+                    {"id": 63, "value": 450}
+                ])),
+                "/currencies?ids=all" => Ok(serde_json::json!([
+                    {"id": 1, "name": "Coin", "description": ""},
+                    {"id": 2, "name": "Karma", "description": ""},
+                    {"id": 63, "name": "Astral Acclaim", "description": ""}
+                ])),
+                "/account/bank" => Ok(serde_json::json!([{"id": 19721, "count": 50}, null])),
+                "/account/materials" => Ok(serde_json::json!([
+                    {"id": 19721, "category": 5, "count": 200},
+                    {"id": 19976, "category": 5, "count": 30}
+                ])),
+                "/account/inventory" => Ok(serde_json::json!([])),
+                "/characters?ids=all" => Ok(serde_json::json!([{
+                    "name": "Gunnar",
+                    "race": "Norn",
+                    "gender": "Male",
+                    "profession": "Guardian",
+                    "level": 80,
+                    "bags": [{
+                        "id": 8932,
+                        "size": 20,
+                        "inventory": [{"id": 19976, "count": 5}]
+                    }]
+                }])),
+                p if p.starts_with("/items?ids=") => {
+                    Ok(serde_json::to_value(mock_items_for_path(p)).unwrap())
+                }
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 100, "current": 2, "max": 5, "done": false, "bits": [0, 1]},
+                    {"id": 200, "current": 1, "max": 1, "done": true, "bits": []}
+                ])),
+                p if p.starts_with("/achievements?ids=") => {
+                    let defs: Vec<serde_json::Value> = p
+                        .strip_prefix("/achievements?ids=")
+                        .unwrap_or("")
+                        .split(',')
+                        .filter_map(|id| id.parse::<u64>().ok())
+                        .filter_map(|id| match id {
+                            100 => Some(serde_json::json!({
+                                "id": 100,
+                                "name": "Fractal Initiate",
+                                "description": "Fractals",
+                                "requirement": "Do 5",
+                                "bits": []
+                            })),
+                            200 => Some(serde_json::json!({
+                                "id": 200,
+                                "name": "Legendary Crafter",
+                                "description": "Craft legendary",
+                                "requirement": "Bind 1",
+                                "bits": []
+                            })),
+                            300 => Some(serde_json::json!({
+                                "id": 300,
+                                "name": "World Boss Slayer",
+                                "description": "Bosses",
+                                "requirement": "Defeat bosses",
+                                "bits": []
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if defs.is_empty() {
+                        Err(CoreError::ApiError {
+                            status: 404,
+                            message: "all ids provided are invalid".into(),
+                        })
+                    } else {
+                        Ok(serde_json::Value::Array(defs))
+                    }
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. get_wallet with multiple filters fetches /account/wallet once
+        let wallet = client
+            .get_wallet("test-key", &["karma", "astral"])
+            .await
+            .unwrap();
+        assert_eq!(wallet.len(), 2);
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/account/wallet")
+                .count(),
+            1
+        );
+
+        // 2. search_owned_items with multiple queries fetches storage endpoints once
+        let owned = client
+            .search_owned_items("test-key", &["ectoplasm", "19976"], true)
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 2);
+        assert_eq!(owned[0].query, "ectoplasm");
+        assert_eq!(owned[0].matches[0].total_count, 250);
+        assert_eq!(owned[1].query, "19976");
+        assert_eq!(owned[1].matches[0].total_count, 35);
+        for ep in [
+            "/account/bank",
+            "/account/materials",
+            "/account/inventory",
+            "/characters?ids=all",
+        ] {
+            assert_eq!(
+                req_log.lock().unwrap().iter().filter(|p| p.as_str() == ep).count(),
+                1,
+                "Expected {ep} to be fetched exactly once"
+            );
+        }
+
+        // 3. search_achievements with mixed numeric IDs + text fetches /account/achievements once
+        let achs = client
+            .search_achievements("test-key", &["100", "300", "999999", "legendary"])
+            .await
+            .unwrap();
+        assert_eq!(achs.len(), 4);
+        assert_eq!(achs[0].matches[0]["name"], "Fractal Initiate");
+        assert_eq!(achs[0].matches[0]["done"], false);
+        assert_eq!(achs[1].matches[0]["name"], "World Boss Slayer");
+        assert_eq!(achs[1].matches[0]["done"], false);
+        assert_eq!(achs[2].match_count, 0);
+        assert_eq!(achs[3].matches[0]["name"], "Legendary Crafter");
+        assert_eq!(achs[3].matches[0]["done"], true);
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/account/achievements")
+                .count(),
+            1
+        );
     }
 }

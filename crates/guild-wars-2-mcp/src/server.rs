@@ -22,15 +22,15 @@ pub struct Gw2McpServer {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WalletArgs {
-    /// Optional substring to filter currency names (e.g. "gold", "karma", "laurel", "astral"). Leave empty for all non-zero currencies.
+    /// Optional currency name substrings to filter by (e.g. ["coin", "karma", "laurel", "astral"]). Leave empty for all non-zero currencies.
     #[serde(default)]
-    pub filter: Option<String>,
+    pub filters: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchOwnedItemsArgs {
-    /// Item name substring (e.g. "ectoplasm", "mystic coin") or numeric GW2 item ID.
-    pub query: String,
+    /// One or more item name substrings (e.g. ["ectoplasm", "mystic coin"]) or numeric GW2 item IDs.
+    pub queries: Vec<String>,
     /// Whether to also scan every character's bags (default: true). Requires 'characters' permission.
     #[serde(default = "default_true")]
     pub include_characters: bool,
@@ -72,8 +72,8 @@ pub struct CheckUnlocksArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchAchievementsArgs {
-    /// Achievement name substring or numeric achievement ID.
-    pub query: String,
+    /// One or more achievement name substrings or numeric achievement IDs.
+    pub queries: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -164,7 +164,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get the user's GW2 wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies, etc.), with optional name filter.")]
+    #[tool(description = "Get the user's GW2 wallet currencies (gold/coin, karma, laurels, astral acclaim, spirit shards, map currencies, etc.), optionally filtered by one or more currency name substrings.")]
     async fn get_wallet(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -174,13 +174,13 @@ impl Gw2McpServer {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.get_wallet(&key, args.filter.as_deref()).await {
+        match self.gw2.get_wallet(&key, &args.filters).await {
             Ok(data) => Self::ok_json(serde_json::json!({ "currencies": data })),
             Err(e) => Self::tool_err(e),
         }
     }
 
-    #[tool(description = "Search the user's bank, material storage, shared inventory, and character bags for items matching a name or item ID. Returns exact counts and locations.")]
+    #[tool(description = "Search the user's bank, material storage, shared inventory, and character bags for one or more item names or numeric item IDs in a single call. Returns grouped counts and locations per query.")]
     async fn search_owned_items(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -192,13 +192,11 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .search_owned_items(&key, &args.query, args.include_characters)
+            .search_owned_items(&key, &args.queries, args.include_characters)
             .await
         {
-            Ok(matches) => Self::ok_json(serde_json::json!({
-                "query": args.query,
-                "match_count": matches.len(),
-                "matches": matches,
+            Ok(results) => Self::ok_json(serde_json::json!({
+                "results": results,
             })),
             Err(e) => Self::tool_err(e),
         }
@@ -315,7 +313,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Search the user's GW2 achievement progress by achievement name substring or numeric ID.")]
+    #[tool(description = "Search the user's GW2 achievement progress for one or more achievement name substrings or numeric IDs in a single call. Returns grouped matches per query.")]
     async fn search_achievements(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -325,9 +323,8 @@ impl Gw2McpServer {
             Ok(k) => k,
             Err(e) => return Self::tool_err(e),
         };
-        match self.gw2.search_achievements(&key, &args.query).await {
+        match self.gw2.search_achievements(&key, &args.queries).await {
             Ok(results) => Self::ok_json(serde_json::json!({
-                "query": args.query,
                 "results": results,
             })),
             Err(e) => Self::tool_err(e),
@@ -466,5 +463,68 @@ mod tests {
         let instructions = info.instructions.expect("server instructions should be set");
         assert!(instructions.contains("api.guildwars2.com/v2"));
         assert!(instructions.contains("Does not access wiki.guildwars2.com"));
+    }
+
+    #[tokio::test]
+    async fn test_batch_tool_schemas_use_array_fields() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
+
+        let tools = server.tool_router.list_all();
+        let schema_for = |name: &str| -> serde_json::Value {
+            let tool = tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("Missing tool {name}"));
+            serde_json::to_value(&*tool.input_schema).unwrap()
+        };
+
+        // get_wallet: optional `filters: Vec<String>`, no singular `filter`
+        let wallet_schema = schema_for("get_wallet");
+        let wallet_props = wallet_schema["properties"].as_object().unwrap();
+        assert_eq!(wallet_props["filters"]["type"], "array");
+        assert!(!wallet_props.contains_key("filter"));
+        let wallet_required = wallet_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(!wallet_required.iter().any(|v| v == "filters"));
+
+        // search_owned_items: required `queries: Vec<String>`, no singular `query`
+        let owned_schema = schema_for("search_owned_items");
+        let owned_props = owned_schema["properties"].as_object().unwrap();
+        assert_eq!(owned_props["queries"]["type"], "array");
+        assert!(!owned_props.contains_key("query"));
+        let owned_required = owned_schema["required"].as_array().unwrap();
+        assert!(owned_required.iter().any(|v| v == "queries"));
+
+        // search_achievements: required `queries: Vec<String>`, no singular `query`
+        let ach_schema = schema_for("search_achievements");
+        let ach_props = ach_schema["properties"].as_object().unwrap();
+        assert_eq!(ach_props["queries"]["type"], "array");
+        assert!(!ach_props.contains_key("query"));
+        let ach_required = ach_schema["required"].as_array().unwrap();
+        assert!(ach_required.iter().any(|v| v == "queries"));
+    }
+
+    #[test]
+    fn test_batch_args_deserialization() {
+        let default_wallet: WalletArgs = serde_json::from_str("{}").unwrap();
+        assert!(default_wallet.filters.is_empty());
+
+        let filtered_wallet: WalletArgs =
+            serde_json::from_str(r#"{"filters":["coin","karma"]}"#).unwrap();
+        assert_eq!(filtered_wallet.filters, vec!["coin", "karma"]);
+
+        let owned: SearchOwnedItemsArgs =
+            serde_json::from_str(r#"{"queries":["ectoplasm","19976"]}"#).unwrap();
+        assert_eq!(owned.queries, vec!["ectoplasm", "19976"]);
+        assert!(owned.include_characters);
+
+        let achs: SearchAchievementsArgs =
+            serde_json::from_str(r#"{"queries":["123","fractal"]}"#).unwrap();
+        assert_eq!(achs.queries, vec!["123", "fractal"]);
     }
 }
