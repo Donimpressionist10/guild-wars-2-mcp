@@ -27,6 +27,13 @@ where
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
+fn deserialize_null_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 fn deserialize_null_vec_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -75,6 +82,12 @@ fn default_true() -> bool {
 pub struct CharacterDetailsArgs {
     /// Exact character name (call list_characters first if unsure).
     pub character_name: String,
+    /// Include all equipment templates (equipment_tabs) and build templates (build_tabs) with resolved specializations, traits, and skills when the API key has 'builds' permission (default: true).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_bool_default_true"
+    )]
+    pub include_tabs: bool,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
@@ -151,6 +164,19 @@ pub struct MasteriesArgs {
     #[serde(default)]
     pub region: Option<String>,
     /// Optional substring filter matching mastery track names or individual tier names (e.g. "gliding", "jade bot", "rift", "fractal").
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct LegendaryArmoryArgs {
+    /// Optional item category, weapon/armor subtype, or armor weight filter (e.g. "Weapon", "Armor", "Trinket", "Back", "Rune", "Sigil", "Relic", "Axe", "Sword", "Heavy").
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional name, subtype, weight class, or numeric item ID filter (e.g. "Bolt", "ShortBow", "30699").
     #[serde(default)]
     pub query: Option<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
@@ -311,7 +337,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get detailed information for a specific GW2 character including equipped gear, upgrades, infusions, selected stats, and crafting levels.")]
+    #[tool(description = "Get detailed information for a specific GW2 character including equipped gear (with item types/subtypes, upgrades, infusions, selected stats), crafting levels, and optionally all equipment templates (equipment_tabs) and build templates (build_tabs) with resolved specializations, traits, and skills.")]
     async fn get_character_details(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -323,7 +349,12 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .get_character_details(&key, &args.character_name, args.force_refresh)
+            .get_character_details(
+                &key,
+                &args.character_name,
+                args.include_tabs,
+                args.force_refresh,
+            )
             .await
         {
             Ok(data) => Self::ok_json(data),
@@ -436,6 +467,31 @@ impl Gw2McpServer {
             .get_masteries(
                 &key,
                 args.region.as_deref(),
+                args.query.as_deref(),
+                args.force_refresh,
+            )
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get all legendary items unlocked in the user's Legendary Armory with copy counts, max armory limits, item types/subtypes (e.g. Weapon/Sword, Armor/Heavy), and optional category or query filtering.")]
+    async fn get_legendary_armory(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<LegendaryArmoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.resolve_api_key(&ctx) {
+            Ok(k) => k,
+            Err(e) => return Self::tool_err(e),
+        };
+        match self
+            .gw2
+            .get_legendary_armory(
+                &key,
+                args.category.as_deref(),
                 args.query.as_deref(),
                 args.force_refresh,
             )
@@ -607,7 +663,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -620,6 +676,7 @@ mod tests {
             "get_daily_fractals",
             "get_daily_weekly_progress",
             "get_masteries",
+            "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",
             "search_achievements",
@@ -703,8 +760,13 @@ mod tests {
             .unwrap_or_default();
         assert!(dw_required.is_empty());
 
-        // get_wizards_vault, get_daily_fractals, get_masteries: all args optional
-        for tool_name in ["get_wizards_vault", "get_daily_fractals", "get_masteries"] {
+        // get_wizards_vault, get_daily_fractals, get_masteries, get_legendary_armory: all args optional
+        for tool_name in [
+            "get_wizards_vault",
+            "get_daily_fractals",
+            "get_masteries",
+            "get_legendary_armory",
+        ] {
             let schema = schema_for(tool_name);
             let required = schema
                 .get("required")
@@ -716,6 +778,19 @@ mod tests {
                 "{tool_name} should have no required arguments"
             );
         }
+        let armory_props = schema_for("get_legendary_armory")["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(armory_props.contains_key("category"));
+        assert!(armory_props.contains_key("query"));
+        assert_eq!(armory_props["force_refresh"]["type"], "boolean");
+
+        let char_details_props = schema_for("get_character_details")["properties"]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(char_details_props["include_tabs"]["type"], "boolean");
         let wv_props = schema_for("get_wizards_vault")["properties"]
             .as_object()
             .unwrap()
@@ -777,7 +852,34 @@ mod tests {
             serde_json::from_str(r#"{"character_name":"Gunnar Ironbrew","force_refresh":null}"#)
                 .unwrap();
         assert_eq!(details.character_name, "Gunnar Ironbrew");
+        assert!(details.include_tabs);
         assert!(!details.force_refresh);
+
+        let details_no_tabs: CharacterDetailsArgs = serde_json::from_str(
+            r#"{"character_name":"Gunnar Ironbrew","include_tabs":false,"force_refresh":true}"#,
+        )
+        .unwrap();
+        assert!(!details_no_tabs.include_tabs);
+        assert!(details_no_tabs.force_refresh);
+
+        let details_null_tabs: CharacterDetailsArgs = serde_json::from_str(
+            r#"{"character_name":"Gunnar Ironbrew","include_tabs":null}"#,
+        )
+        .unwrap();
+        assert!(details_null_tabs.include_tabs);
+
+        let armory_default: LegendaryArmoryArgs = serde_json::from_str("{}").unwrap();
+        assert!(armory_default.category.is_none());
+        assert!(armory_default.query.is_none());
+        assert!(!armory_default.force_refresh);
+
+        let armory_filtered: LegendaryArmoryArgs = serde_json::from_str(
+            r#"{"category":"Weapon","query":"Bolt","force_refresh":null}"#,
+        )
+        .unwrap();
+        assert_eq!(armory_filtered.category.as_deref(), Some("Weapon"));
+        assert_eq!(armory_filtered.query.as_deref(), Some("Bolt"));
+        assert!(!armory_filtered.force_refresh);
 
         let inv: CharacterInventoryArgs =
             serde_json::from_str(r#"{"character_name":"Gunnar Ironbrew","force_refresh":true}"#)
@@ -852,6 +954,7 @@ mod tests {
             "get_daily_fractals",
             "get_daily_weekly_progress",
             "get_masteries",
+            "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",
             "search_achievements",
