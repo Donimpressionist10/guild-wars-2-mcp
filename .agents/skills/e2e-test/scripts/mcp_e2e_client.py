@@ -11,22 +11,77 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 DEFAULT_BINARY = "target/release/guild-wars-2-mcp"
 PROTOCOL_VERSION = "2025-03-26"
+STDERR_MAX_BYTES = 256 * 1024
+READ_CHUNK_SIZE = 65536
 
 
 class McpClientError(RuntimeError):
     """Raised when the MCP server fails to start, respond, or speak valid JSON-RPC."""
+
+
+class StderrDrainer:
+    """Continuously drains a child process's stderr pipe on a daemon thread.
+
+    Prevents pipe-buffer deadlocks when the server emits verbose logs
+    (e.g., RUST_LOG=debug or large batch runs).
+    """
+
+    def __init__(self, pipe: BinaryIO, max_bytes: int = STDERR_MAX_BYTES) -> None:
+        self._pipe = pipe
+        self._max_bytes = max_bytes
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, name="mcp-stderr-drain", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            fd = self._pipe.fileno()
+        except (OSError, ValueError):
+            return
+        while True:
+            try:
+                chunk = os.read(fd, READ_CHUNK_SIZE)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self._lock:
+                self._buf.extend(chunk)
+                if len(self._buf) > self._max_bytes:
+                    excess = len(self._buf) - self._max_bytes
+                    del self._buf[:excess]
+
+    def get_text(self) -> str:
+        with self._lock:
+            return bytes(self._buf).decode("utf-8", errors="replace").strip()
+
+    def join(self, timeout: float = 1.0) -> None:
+        self._thread.join(timeout=timeout)
+
+
+def _close_pipe(pipe: Any) -> None:
+    if pipe is None:
+        return
+    try:
+        if not pipe.closed:
+            pipe.close()
+    except OSError:
+        pass
 
 
 class StdioMcpClient:
@@ -44,6 +99,8 @@ class StdioMcpClient:
         self.db_url = db_url
         self.cwd = cwd
         self.proc: subprocess.Popen[bytes] | None = None
+        self._stderr_drainer: StderrDrainer | None = None
+        self._stdout_buf = bytearray()
         self._next_id = 1
         self.server_info: dict[str, Any] = {}
 
@@ -66,6 +123,7 @@ class StdioMcpClient:
         if self.db_url:
             env["CACHE_DATABASE_URL"] = self.db_url
 
+        self._stdout_buf.clear()
         self.proc = subprocess.Popen(
             [str(binary_path), "--stdio"],
             stdin=subprocess.PIPE,
@@ -74,19 +132,30 @@ class StdioMcpClient:
             env=env,
             cwd=self.cwd,
         )
+        try:
+            assert self.proc.stderr is not None
+            self._stderr_drainer = StderrDrainer(self.proc.stderr)
 
-        resp = self.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "gw2-mcp-e2e", "version": "0.1.0"},
-            },
-        )
-        if "error" in resp:
-            raise McpClientError(f"MCP initialize failed: {resp['error']}")
-        self.server_info = resp.get("result", {})
-        self.notify("notifications/initialized", {})
+            resp = self.request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "gw2-mcp-e2e", "version": "0.1.0"},
+                },
+            )
+            if "error" in resp:
+                raise McpClientError(f"MCP initialize failed: {resp['error']}")
+            self.server_info = resp.get("result", {})
+            self.notify("notifications/initialized", {})
+        except Exception:
+            self.close(force=True)
+            raise
+
+    def get_stderr(self) -> str:
+        if self._stderr_drainer is None:
+            return ""
+        return self._stderr_drainer.get_text()
 
     def _send(self, payload: dict[str, Any]) -> None:
         assert self.proc is not None and self.proc.stdin is not None
@@ -94,8 +163,8 @@ class StdioMcpClient:
         try:
             self.proc.stdin.write(encoded)
             self.proc.stdin.flush()
-        except BrokenPipeError as exc:
-            stderr_text = self.read_stderr_nonblocking()
+        except (BrokenPipeError, OSError) as exc:
+            stderr_text = self.get_stderr()
             raise McpClientError(
                 f"Server exited unexpectedly while sending request.\nStderr:\n{stderr_text}"
             ) from exc
@@ -104,40 +173,52 @@ class StdioMcpClient:
         assert self.proc is not None and self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + timeout
-        buf = bytearray()
 
         while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                line_bytes = bytes(self._stdout_buf[:nl])
+                del self._stdout_buf[: nl + 1]
+                return line_bytes.decode("utf-8", errors="replace").strip()
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                stderr_text = self.read_stderr_nonblocking()
+                stderr_text = self.get_stderr()
                 raise McpClientError(
                     f"Timed out after {timeout:.1f}s waiting for MCP response.\n"
                     f"Stderr:\n{stderr_text}"
                 )
+
             ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
             if not ready:
                 if self.proc.poll() is not None:
-                    stderr_text = self.read_stderr_nonblocking()
-                    raise McpClientError(
-                        f"Server exited with code {self.proc.returncode} before responding.\n"
-                        f"Stderr:\n{stderr_text}"
-                    )
-                continue
+                    # Do one final non-blocking check in case bytes arrived right before exit.
+                    ready_after, _, _ = select.select([fd], [], [], 0.05)
+                    if not ready_after:
+                        if self._stdout_buf:
+                            line_bytes = bytes(self._stdout_buf)
+                            self._stdout_buf.clear()
+                            return line_bytes.decode("utf-8", errors="replace").strip()
+                        stderr_text = self.get_stderr()
+                        raise McpClientError(
+                            f"Server exited with code {self.proc.returncode} before responding.\n"
+                            f"Stderr:\n{stderr_text}"
+                        )
+                else:
+                    continue
 
-            chunk = os.read(fd, 1)
+            chunk = os.read(fd, READ_CHUNK_SIZE)
             if not chunk:
-                if buf:
-                    break
-                stderr_text = self.read_stderr_nonblocking()
+                if self._stdout_buf:
+                    line_bytes = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return line_bytes.decode("utf-8", errors="replace").strip()
+                stderr_text = self.get_stderr()
                 raise McpClientError(
                     f"Server closed stdout unexpectedly (exit code {self.proc.poll()}).\n"
                     f"Stderr:\n{stderr_text}"
                 )
-            if chunk == b"\n":
-                break
-            buf.extend(chunk)
-
-        return buf.decode("utf-8", errors="replace").strip()
+            self._stdout_buf.extend(chunk)
 
     def request(
         self, method: str, params: dict[str, Any] | None = None
@@ -151,7 +232,13 @@ class StdioMcpClient:
 
         deadline = time.monotonic() + self.timeout
         while True:
-            remaining = max(0.1, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stderr_text = self.get_stderr()
+                raise McpClientError(
+                    f"Timed out after {self.timeout:.1f}s waiting for MCP response to '{method}'.\n"
+                    f"Stderr:\n{stderr_text}"
+                )
             line = self._read_line(remaining)
             if not line:
                 continue
@@ -189,37 +276,31 @@ class StdioMcpClient:
             raise McpClientError(f"tools/call({name}) JSON-RPC error: {resp['error']}")
         return resp.get("result", {})
 
-    def read_stderr_nonblocking(self) -> str:
-        if self.proc is None or self.proc.stderr is None:
-            return ""
-        fd = self.proc.stderr.fileno()
-        chunks: list[bytes] = []
-        while True:
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if not ready:
-                break
-            data = os.read(fd, 65536)
-            if not data:
-                break
-            chunks.append(data)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
-
-    def close(self) -> None:
-        if self.proc is None:
+    def close(self, *, force: bool = False) -> None:
+        proc = self.proc
+        if proc is None:
             return
+        self.proc = None
         try:
-            if self.proc.stdin and not self.proc.stdin.closed:
-                self.proc.stdin.close()
-            self.proc.wait(timeout=5)
+            _close_pipe(proc.stdin)
+            if force:
+                proc.terminate()
+                proc.wait(timeout=3)
+            else:
+                proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.proc.terminate()
+            proc.terminate()
             try:
-                self.proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+                proc.kill()
+                proc.wait()
         finally:
-            self.proc = None
+            if self._stderr_drainer is not None:
+                self._stderr_drainer.join(timeout=1.0)
+            _close_pipe(proc.stdin)
+            _close_pipe(proc.stdout)
+            _close_pipe(proc.stderr)
 
 
 def extract_content(result: dict[str, Any]) -> Any:
@@ -236,6 +317,58 @@ def extract_content(result: dict[str, Any]) -> Any:
         except json.JSONDecodeError:
             return texts[0]
     return joined
+
+
+def _parse_dotenv_value(raw: str) -> str:
+    """Parse a dotenvy-style right-hand value, stripping surrounding quotes and comments."""
+    val = raw.lstrip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        chars: list[str] = []
+        escaped = False
+        for ch in val[1:]:
+            if escaped:
+                chars.append(ch)
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                break
+            else:
+                chars.append(ch)
+        return "".join(chars).strip()
+    # Unquoted value: strip inline comment starting with '#' (either at start or after whitespace).
+    val = re.sub(r"(^|\s)#.*$", "", val)
+    return val.strip()
+
+
+def detect_gw2_api_key(dotenv_path: Path = Path(".env")) -> tuple[bool, str]:
+    """Check whether GW2_API_KEY is non-empty in env or .env without exposing its value."""
+    if os.environ.get("GW2_API_KEY", "").strip():
+        return True, "env"
+    if dotenv_path.exists():
+        for raw_line in dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = re.sub(r"^export\s+", "", line)
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == "GW2_API_KEY":
+                return bool(_parse_dotenv_value(value)), ".env"
+    return False, "none"
+
+
+def cmd_check_env(args: argparse.Namespace) -> int:
+    available, source = detect_gw2_api_key(Path(args.env_file))
+    if args.json:
+        print(json.dumps({"available": available, "source": source}, indent=2))
+    else:
+        print(f"GW2_API_KEY available: {available} (source: {source})")
+    return 0
 
 
 def cmd_list_tools(args: argparse.Namespace) -> int:
@@ -290,7 +423,7 @@ def cmd_call(args: argparse.Namespace) -> int:
 
     with StdioMcpClient(args.binary, timeout=args.timeout, db_url=args.db) as client:
         result = client.call_tool(args.tool, tool_args)
-        stderr_text = client.read_stderr_nonblocking()
+        stderr_text = client.get_stderr()
 
     is_error = bool(result.get("isError", False))
     parsed = extract_content(result)
@@ -313,6 +446,24 @@ def cmd_call(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_batch_cases(cases: Any) -> str | None:
+    if not isinstance(cases, list) or not cases:
+        return "Batch input must be a non-empty JSON array of test cases."
+    for idx, case in enumerate(cases, start=1):
+        if not isinstance(case, dict):
+            return f"Case #{idx} must be a JSON object."
+        tool = case.get("tool")
+        if not isinstance(tool, str) or not tool.strip():
+            return f"Case #{idx} must have a non-empty string 'tool' field."
+        if "args" in case and not isinstance(case["args"], dict):
+            return f"Case #{idx} 'args' must be a JSON object."
+        if "expect_error" in case and not isinstance(case["expect_error"], bool):
+            return f"Case #{idx} 'expect_error' must be a boolean."
+        if "name" in case and case["name"] is not None and not isinstance(case["name"], str):
+            return f"Case #{idx} 'name' must be a string."
+    return None
+
+
 def cmd_batch(args: argparse.Namespace) -> int:
     if args.file:
         raw = Path(args.file).read_text(encoding="utf-8")
@@ -327,8 +478,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
         print(f"ERROR: Invalid JSON batch specification: {exc}", file=sys.stderr)
         return 2
 
-    if not isinstance(cases, list) or not cases:
-        print("ERROR: Batch input must be a non-empty JSON array of test cases.", file=sys.stderr)
+    validation_error = _validate_batch_cases(cases)
+    if validation_error:
+        print(f"ERROR: {validation_error}", file=sys.stderr)
         return 2
 
     failures = 0
@@ -336,12 +488,13 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
     with StdioMcpClient(args.binary, timeout=args.timeout, db_url=args.db) as client:
         for idx, case in enumerate(cases, start=1):
-            label = case.get("name") or f"case-{idx}:{case.get('tool')}"
+            label = case.get("name") or f"case-{idx}:{case['tool']}"
             tool = case["tool"]
             tool_args = case.get("args", {})
-            expect_error = bool(case.get("expect_error", False))
+            expect_error = case.get("expect_error", False)
 
             started = time.monotonic()
+            server_died = False
             try:
                 result = client.call_tool(tool, tool_args)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -355,13 +508,14 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 content = None
                 passed = False
                 error_detail = str(exc)
+                server_died = client.proc is None or client.proc.poll() is not None
 
             status = "PASS" if passed else "FAIL"
             if not passed:
                 failures += 1
 
             print(f"[{status}] {label} ({tool}, {elapsed_ms}ms, isError={str(is_error).lower()})")
-            entry = {
+            entry: dict[str, Any] = {
                 "name": label,
                 "tool": tool,
                 "arguments": tool_args,
@@ -381,7 +535,18 @@ def cmd_batch(args: argparse.Namespace) -> int:
                     preview = preview[:2000] + "\n... [truncated; pass --full for complete output]"
                 print(preview)
 
-        stderr_text = client.read_stderr_nonblocking()
+            if server_died:
+                remaining = len(cases) - idx
+                if remaining > 0:
+                    failures += remaining
+                    exit_code = client.proc.poll() if client.proc is not None else None
+                    print(
+                        f"ABORT: Server exited (code {exit_code}); skipping {remaining} remaining case(s).",
+                        file=sys.stderr,
+                    )
+                break
+
+        stderr_text = client.get_stderr()
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(results_out, indent=2), encoding="utf-8")
@@ -399,6 +564,43 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _parse_mcp_http_response(body: str, content_type: str) -> dict[str, Any]:
+    """Parse a JSON or SSE Streamable HTTP response into a JSON-RPC message dict."""
+    stripped = body.strip()
+    if "text/event-stream" in content_type.lower() or stripped.startswith("data:") or "\ndata:" in stripped:
+        events: list[str] = []
+        current: list[str] = []
+        for raw_line in body.splitlines():
+            line = raw_line.rstrip("\r")
+            if line == "":
+                if current:
+                    events.append("\n".join(current))
+                    current = []
+            elif line.startswith("data:"):
+                data = line[5:]
+                if data.startswith(" "):
+                    data = data[1:]
+                current.append(data)
+        if current:
+            events.append("\n".join(current))
+        for event_data in events:
+            event_data = event_data.strip()
+            if not event_data:
+                continue
+            try:
+                parsed = json.loads(event_data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and (parsed.get("id") == 1 or "result" in parsed or "error" in parsed):
+                return parsed
+        raise ValueError(f"No JSON-RPC message found in SSE stream: {body!r}")
+
+    parsed = json.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 def cmd_http_smoke(args: argparse.Namespace) -> int:
     binary_path = Path(args.binary)
     if not binary_path.exists():
@@ -408,17 +610,25 @@ def cmd_http_smoke(args: argparse.Namespace) -> int:
     port = _pick_free_port()
     bind_addr = f"127.0.0.1:{port}"
     env = os.environ.copy()
-    env.pop("MCP_TRANSPORT", None)
+    # Explicitly set "http" (not unset) so dotenvy cannot override it with MCP_TRANSPORT=stdio from .env.
+    env["MCP_TRANSPORT"] = "http"
     env["MCP_BIND_ADDR"] = bind_addr
     if args.db:
         env["CACHE_DATABASE_URL"] = args.db
 
+    # Bypass any HTTP_PROXY/ALL_PROXY for loopback health & MCP requests.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     proc = subprocess.Popen(
         [str(binary_path)],
-        stdout=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         env=env,
     )
+    assert proc.stderr is not None
+    stderr_drainer = StderrDrainer(proc.stderr)
+
     try:
         health_url = f"http://{bind_addr}/health"
         deadline = time.monotonic() + args.timeout
@@ -426,29 +636,23 @@ def cmd_http_smoke(args: argparse.Namespace) -> int:
         last_err: Exception | None = None
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                stderr_drainer.join(timeout=1.0)
                 print(
-                    f"FAIL: HTTP server exited prematurely ({proc.returncode}).\n{stderr_text}",
+                    f"FAIL: HTTP server exited prematurely ({proc.returncode}).\n"
+                    f"{stderr_drainer.get_text()}",
                     file=sys.stderr,
                 )
                 return 1
             try:
-                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                with opener.open(health_url, timeout=1.0) as resp:
                     if resp.status == 200:
                         health_body = resp.read().decode("utf-8", errors="replace").strip()
                         break
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                 last_err = exc
                 time.sleep(0.15)
         else:
-            proc.terminate()
-            stderr_text = ""
-            if proc.stderr:
-                try:
-                    _, err_bytes = proc.communicate(timeout=2)
-                    stderr_text = err_bytes.decode("utf-8", errors="replace").strip()
-                except subprocess.TimeoutExpired:
-                    pass
+            stderr_text = stderr_drainer.get_text()
             msg = f"FAIL: Timed out waiting for {health_url}"
             if last_err:
                 msg += f" (last error: {last_err})"
@@ -484,12 +688,52 @@ def cmd_http_smoke(args: argparse.Namespace) -> int:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status != 200 or "guild-wars-2-mcp" not in body:
-                print(f"FAIL: Unexpected /mcp initialize response ({resp.status}): {body}", file=sys.stderr)
-                return 1
-            print(f"[PASS] POST /mcp initialize -> {resp.status} (server identified as guild-wars-2-mcp)")
+        try:
+            with opener.open(req, timeout=args.timeout) as resp:
+                status = resp.status
+                content_type = resp.headers.get("Content-Type", "")
+                body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            stderr_text = stderr_drainer.get_text()
+            print(
+                f"FAIL: POST /mcp returned HTTP {exc.code}: {err_body}\n"
+                + (f"Server stderr:\n{stderr_text}" if stderr_text else ""),
+                file=sys.stderr,
+            )
+            return 1
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            stderr_text = stderr_drainer.get_text()
+            print(
+                f"FAIL: POST /mcp request failed: {exc}\n"
+                + (f"Server stderr:\n{stderr_text}" if stderr_text else ""),
+                file=sys.stderr,
+            )
+            return 1
+
+        if status != 200:
+            print(f"FAIL: Unexpected /mcp HTTP status ({status}): {body}", file=sys.stderr)
+            return 1
+
+        try:
+            msg = _parse_mcp_http_response(body, content_type)
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(f"FAIL: Could not parse /mcp initialize response ({exc}): {body!r}", file=sys.stderr)
+            return 1
+
+        if "error" in msg:
+            print(f"FAIL: /mcp initialize returned JSON-RPC error: {msg['error']}", file=sys.stderr)
+            return 1
+
+        server_name = msg.get("result", {}).get("serverInfo", {}).get("name")
+        if server_name != "guild-wars-2-mcp":
+            print(
+                f"FAIL: Unexpected serverInfo.name={server_name!r} in /mcp initialize response: {msg}",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(f"[PASS] POST /mcp initialize -> {status} (serverInfo.name={server_name!r})")
         return 0
     finally:
         proc.terminate()
@@ -498,9 +742,30 @@ def cmd_http_smoke(args: argparse.Namespace) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        stderr_drainer.join(timeout=1.0)
+        _close_pipe(proc.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # Shared parent parser with SUPPRESS defaults so global flags work both before and after subcommands.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--binary",
+        default=argparse.SUPPRESS,
+        help=f"Path to compiled guild-wars-2-mcp binary (default: {DEFAULT_BINARY}).",
+    )
+    common.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS,
+        help="Per-request timeout in seconds (default: 30).",
+    )
+    common.add_argument(
+        "--db",
+        default=argparse.SUPPRESS,
+        help="Optional override for CACHE_DATABASE_URL.",
+    )
+
     parser = argparse.ArgumentParser(
         description="End-to-end MCP test harness for guild-wars-2-mcp."
     )
@@ -523,7 +788,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_list = sub.add_parser("list-tools", help="Run MCP handshake and list registered tools.")
+    p_env = sub.add_parser(
+        "check-env",
+        parents=[common],
+        help="Check whether GW2_API_KEY is available in env or .env (without printing it).",
+    )
+    p_env.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env file to inspect (default: .env).",
+    )
+    p_env.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_env.set_defaults(func=cmd_check_env)
+
+    p_list = sub.add_parser(
+        "list-tools",
+        parents=[common],
+        help="Run MCP handshake and list registered tools.",
+    )
     p_list.add_argument("--schemas", action="store_true", help="Include full JSON input schemas.")
     p_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_list.add_argument(
@@ -533,7 +815,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_list.set_defaults(func=cmd_list_tools)
 
-    p_call = sub.add_parser("call", help="Call a single MCP tool against the binary.")
+    p_call = sub.add_parser(
+        "call",
+        parents=[common],
+        help="Call a single MCP tool against the binary.",
+    )
     p_call.add_argument("--tool", required=True, help="MCP tool name to invoke.")
     p_call.add_argument("--args", default="{}", help="JSON object string of tool arguments.")
     p_call.add_argument(
@@ -543,7 +829,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_call.set_defaults(func=cmd_call)
 
-    p_batch = sub.add_parser("batch", help="Run multiple tool calls in one MCP session.")
+    p_batch = sub.add_parser(
+        "batch",
+        parents=[common],
+        help="Run multiple tool calls in one MCP session.",
+    )
     p_batch.add_argument("--file", help="Path to JSON file containing test case array.")
     p_batch.add_argument("--cases", help="Inline JSON string containing test case array.")
     p_batch.add_argument(
@@ -562,7 +852,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_batch.set_defaults(func=cmd_batch)
 
-    p_http = sub.add_parser("http-smoke", help="Verify Streamable HTTP /health and /mcp initialize.")
+    p_http = sub.add_parser(
+        "http-smoke",
+        parents=[common],
+        help="Verify Streamable HTTP /health and /mcp initialize.",
+    )
     p_http.set_defaults(func=cmd_http_smoke)
 
     return parser

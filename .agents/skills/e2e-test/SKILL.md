@@ -72,7 +72,7 @@ Verify:
 Check whether `GW2_API_KEY` is configured **without printing its value**:
 
 ```bash
-python3 -c 'import os, pathlib; has_env = bool(os.environ.get("GW2_API_KEY", "").strip()); env_file = pathlib.Path(".env"); has_dotenv = env_file.exists() and any(l.startswith("GW2_API_KEY=") and l.split("=", 1)[1].strip() for l in env_file.read_text().splitlines() if not l.lstrip().startswith("#")); print("GW2_API_KEY available:", has_env or has_dotenv)'
+python3 .agents/skills/e2e-test/scripts/mcp_e2e_client.py check-env
 ```
 
 > **Never fake coverage:** If account-scoped tools changed and `GW2_API_KEY` is unavailable, still verify their `inputSchema` and graceful `MissingApiKey` error handling with `--expect-error`, and clearly report to the user that live account E2E calls were skipped until `GW2_API_KEY` is configured in `.env` or the environment.
@@ -104,7 +104,7 @@ python3 .agents/skills/e2e-test/scripts/mcp_e2e_client.py batch --verbose --case
 
 > **Inspect the actual payload, not just the exit code.** Confirm the returned JSON has the expected keys, values, counts, formatting, and semantics for the change under test.
 
-> **Cache isolation (optional):** If a test intentionally tests empty-cache behavior or cache mutations without touching `data/gw2_cache.db`, pass `--db sqlite:///tmp/gw2_e2e_test.db?mode=rwc` and remove the temp file afterward.
+> **Cache isolation (optional):** If a test intentionally tests empty-cache behavior or cache mutations without touching `data/gw2_cache.db`, pass `--db 'sqlite:///tmp/gw2_e2e_test.db?mode=rwc'` (quoted so shells like `zsh` do not glob `?`) and remove the temp file afterward.
 
 ### 6. Verify HTTP Transport (When Entry Point or Transport Changed)
 
