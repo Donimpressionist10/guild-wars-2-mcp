@@ -38,6 +38,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 
 - `crates/gw2-core` — GW2 API v2 client, formatting helpers, and SQLite cache layer.
 - `crates/guild-wars-2-mcp` — standalone MCP server binary exposing all tools over `stdio` and Streamable HTTP, plus the `--sync-items` catalog sync CLI.
+- `skills/` — domain-specific Agent Skills for MCP host agents (see [Agent Skills](#agent-skills)).
 
 ## Prerequisites
 
@@ -118,6 +119,14 @@ cargo run --release -p guild-wars-2-mcp
 - **MCP endpoint**: `http://127.0.0.1:8080/mcp`
 - **Health check**: `http://127.0.0.1:8080/health`
 - **Authentication header**: Pass `x-gw2-api-key: <YOUR-GW2-API-KEY>` on HTTP requests (or set `GW2_API_KEY` in the server environment as a default fallback).
+
+## Agent Skills
+
+Domain-specific Agent Skills live under `skills/` and follow the standard `SKILL.md` format:
+
+- [`skills/gw2-source-routing/SKILL.md`](skills/gw2-source-routing/SKILL.md) — teaches MCP host agents when to query `guild-wars-2-mcp` vs. built-in web search (`wiki.guildwars2.com`, build sites) on the first turn, when to combine both in parallel, and how to follow batch/cache discipline and wiki guardrails.
+
+To enable a skill in Antigravity or another `SKILL.md`-compatible agent, copy or symlink the skill folder into your agent's skills directory (for example, `~/.gemini/config/skills/gw2-source-routing`).
 
 ## Development & Testing
 
