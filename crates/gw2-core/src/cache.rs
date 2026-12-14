@@ -376,6 +376,7 @@ mod tests {
             vendor_value: 20,
             chat_link: Some("[&AgEJTTAA]".into()),
             flags: vec![],
+            default_skin: None,
             details: None,
         };
         cache.put_items(std::slice::from_ref(&item)).await.unwrap();
@@ -401,6 +402,7 @@ mod tests {
             vendor_value: 0,
             chat_link: None,
             flags: vec![],
+            default_skin: None,
             details: None,
         };
 

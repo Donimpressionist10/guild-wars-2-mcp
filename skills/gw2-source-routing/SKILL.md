@@ -37,8 +37,10 @@ Choose the right data source on the **first turn** for every Guild Wars 2 reques
 | Daily & weekly reset lockouts | `get_daily_weekly_progress` | Covers `worldbosses`, `mapchests`, `dailycrafting`, `dungeons`, `raids` (filter via `categories`). |
 | Mastery tracks, tiers & Mastery Point balances | `get_masteries` | Filter by `region` or `query`. |
 | Active TP buy orders, sell listings & delivery box | `get_trading_post_activity` | Requires `tradingpost` scope. |
-| Account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins) | `check_unlocks` | Pass `category` and optional `query` (`query` filters dyes/minis/gliders/titles/outfits; `mounts` returns all unlocked mounts and `skins` returns unlock count only). |
-| Achievement completion & progress | `search_achievements` | Batch via `queries: [...]` (names or numeric IDs). |
+| Account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins) | `check_unlocks` | Pass `category` and optional `query` (`query` filters dyes/minis/gliders/titles/outfits by name; for `skins`, accepts comma-separated numeric skin IDs or a name substring via local `item_cache`; `mounts` returns all unlocked mounts). |
+| Browse achievement groups & categories (festivals, collections, dailies) | `list_achievement_categories` | Public (no API key). Filter by `group` (e.g. `"Festivals"`) or `query` (e.g. `"wintersday"`) to discover category IDs. |
+| Full category achievements, collections & AP breakdown | `get_achievement_category` | Pass category ID or name (e.g. `"Wintersday Traditions"`). Surfaces 0-progress achievements, tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection `bits` (supports `only_incomplete: true`, `include_bits`). Auto-annotates account progress when `progression` scope is present. |
+| Achievement completion & progress by name or ID | `search_achievements` | Batch via `queries: [...]` (names of tracked achievements or numeric IDs). Returns tiers, AP, repeatable progress, prerequisites, rewards, and resolved collection `bits` (`include_bits`). |
 | Exact item metadata (rarity, type, stats, flags, chat link) | `lookup_item` | Numeric ID queries `/v2/items` live; name queries use local `item_cache`. |
 | Live Trading Post buy/sell prices | `get_tp_prices` | Batch via `item_ids: [...]` (preferred) or `item_names: [...]` (uses local `item_cache`). |
 | **Discipline** crafting recipes & TP ingredient costs | `get_crafting_recipes` | Covers `/v2/recipes` only (Armorsmith, Weaponsmith, Chef, etc.). **Does not include Mystic Forge recipes.** |
@@ -66,7 +68,7 @@ For requests that blend **game context** with **account or market state**, dispa
 | **Choice chest / container pick** ("What should I take from the Amnytas Hero's Choice Chest?") | `get_wallet` / `search_owned_items` if account-bound options may matter; follow up with one batched `get_tp_prices` once contents are confirmed. | `"Amnytas Hero's Choice Chest" site:wiki.guildwars2.com` |
 | **Legendary / Mystic Forge crafting plan** ("How close am I to crafting Vision / Twilight?") | `get_legendary_armory`, `get_wallet`, `search_owned_items` for known core staples (Ectoplasm, Mystic Coin, Mystic Clover, Obsidian Shard). | `"<Legendary name>" recipe site:wiki.guildwars2.com` |
 | **Character build & gear audit** ("How does my Guardian compare to current meta Firebrand?") | `get_character_details` (or `list_characters` if name unknown) + `get_legendary_armory`. | `"Firebrand" build site:snowcrows.com` (or `metabattle.com` for WvW/PvP/open world) |
-| **Collection / achievement guidance** ("What am I missing for Skyscale?") | `search_achievements(queries=[...])` (+ `check_unlocks` / `search_owned_items` as relevant). | `"<Collection name>" walkthrough site:wiki.guildwars2.com` |
+| **Collection / festival achievement planning** ("What am I missing for Skyscale / Wintersday?") | `list_achievement_categories(query=...)` -> `get_achievement_category(category=..., only_incomplete=true)` (or `search_achievements(queries=[...])` for known IDs) + `get_wallet` / `search_owned_items` as relevant. | `"<Collection or Festival name>" walkthrough site:wiki.guildwars2.com` |
 | **Daily / weekly routine** ("What should I do before reset?") | `get_wizards_vault`, `get_daily_fractals`, `get_daily_weekly_progress`. | Only needed if the user asks for upcoming meta event spawn times or guides. |
 | **Inventory / bag cleanup** ("What in my Warrior's bags can I sell or trash?") | `get_character_inventory(character_name=...)`. | Only for ambiguous trophies/containers whose item description does not clarify collection value. |
 
@@ -82,7 +84,7 @@ For requests that blend **game context** with **account or market state**, dispa
    - Leave `force_refresh` omitted (`false`) by default.
    - Pass `force_refresh: true` **only** when the user explicitly reports a recent in-game change (bought/sold, crafted, looted, swapped gear) or asks for a live refresh.
 4. **Recover cleanly from local `item_cache` misses**:
-   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, and `get_crafting_recipes` resolve against the local SQLite `item_cache`.
+   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, `get_crafting_recipes`, and `check_unlocks(category="skins", query=...)` resolve against the local SQLite `item_cache`.
    - If a name lookup returns empty or a not-found error, find the numeric GW2 item ID via `search_web` on `wiki.guildwars2.com` and re-call the MCP tool with the numeric ID (which fetches `/v2/items` live). Optionally note that `--sync-items=tradable` or `--sync-items` populates the local catalog.
 5. **Surface missing API key scopes transparently**:
    - If an MCP tool fails due to a missing permission (e.g., `builds`, `progression`, `tradingpost`, `unlocks`), report the exact missing scope to the user and do not guess the unavailable account data.

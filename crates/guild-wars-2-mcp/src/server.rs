@@ -115,9 +115,37 @@ pub struct CharacterInventoryArgs {
 pub struct CheckUnlocksArgs {
     /// Unlock category: "mounts", "dyes", "minis", "gliders", "titles", "outfits", or "skins".
     pub category: String,
-    /// Optional name substring to check specific unlocks (e.g. "shadow abyss" for dyes).
+    /// Optional filter to check specific unlocks: name substring for dyes/minis/gliders/titles/outfits, or for "skins" either comma-separated numeric skin IDs (e.g. "6245,6246") or a name substring resolved via local item_cache.
     #[serde(default)]
     pub query: Option<String>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListAchievementCategoriesArgs {
+    /// Optional achievement group name substring or UUID filter (e.g. "Festivals", "Collections", "Story Journal").
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional substring matching group name, category name, or category description (e.g. "wintersday", "festival", "skyscale", "daily").
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AchievementCategoryArgs {
+    /// Numeric GW2 achievement category ID (e.g. "98") or category name / unique substring (e.g. "Wintersday Traditions", "Winter's Presence", "Wintersday Daily"). Call list_achievement_categories first if unsure.
+    pub category: String,
+    /// When true (and account progress is available), omit non-repeatable completed achievements and AP-capped repeatables so only actionable achievements remain (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub only_incomplete: bool,
+    /// Include resolved collection/checklist bits (item, skin, mini, text names + done status) for incomplete achievements (default: true).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_bool_default_true"
+    )]
+    pub include_bits: bool,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
@@ -127,6 +155,12 @@ pub struct CheckUnlocksArgs {
 pub struct SearchAchievementsArgs {
     /// One or more achievement name substrings or numeric achievement IDs.
     pub queries: Vec<String>,
+    /// Include resolved collection/checklist bits (item, skin, mini, text names + done status) for incomplete matched achievements (default: true).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_bool_default_true"
+    )]
+    pub include_bits: bool,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
@@ -522,7 +556,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Check account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins) optionally filtered by name.")]
+    #[tool(description = "Check account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins), optionally filtered by name (or comma-separated numeric skin IDs / cached item names for skins).")]
     async fn check_unlocks(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -542,7 +576,45 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Search the user's GW2 achievement progress for one or more achievement name substrings or numeric IDs in a single call. Returns grouped matches per query.")]
+    #[tool(description = "Browse or search Guild Wars 2 achievement groups and categories (e.g. Festivals, Wintersday, Collections, Daily) from /v2/achievements/groups and /v2/achievements/categories. Works without an API key.")]
+    async fn list_achievement_categories(
+        &self,
+        Parameters(args): Parameters<ListAchievementCategoriesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .gw2
+            .list_achievement_categories(args.group.as_deref(), args.query.as_deref())
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get all achievements and collections in a GW2 achievement category (by numeric ID or category name, e.g. \"Wintersday Traditions\" or \"Wintersday Daily\"), including 0-progress achievements, tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits. Works without an API key, and automatically annotates account progress and category AP summaries when an API key with 'progression' scope is configured.")]
+    async fn get_achievement_category(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<AchievementCategoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = self.resolve_api_key(&ctx).ok();
+        match self
+            .gw2
+            .get_achievement_category(
+                key.as_deref(),
+                &args.category,
+                args.only_incomplete,
+                args.include_bits,
+                args.force_refresh,
+            )
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Search the user's GW2 achievement progress for one or more achievement name substrings or numeric IDs in a single call. Returns grouped matches per query with tiers, AP earned/remaining, repeatable counts/caps, prerequisites, rewards, and resolved collection bits.")]
     async fn search_achievements(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -554,7 +626,7 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .search_achievements(&key, &args.queries, args.force_refresh)
+            .search_achievements(&key, &args.queries, args.include_bits, args.force_refresh)
             .await
         {
             Ok(results) => Self::ok_json(serde_json::json!({
@@ -663,7 +735,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -679,6 +751,8 @@ mod tests {
             "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",
+            "list_achievement_categories",
+            "get_achievement_category",
             "search_achievements",
             "lookup_item",
             "get_tp_prices",
@@ -741,13 +815,37 @@ mod tests {
         assert!(owned_required.iter().any(|v| v == "queries"));
         assert!(!owned_required.iter().any(|v| v == "locations"));
 
-        // search_achievements: required `queries: Vec<String>`, no singular `query`
+        // search_achievements: required `queries: Vec<String>`, optional `include_bits: bool`, no singular `query`
         let ach_schema = schema_for("search_achievements");
         let ach_props = ach_schema["properties"].as_object().unwrap();
         assert_eq!(ach_props["queries"]["type"], "array");
+        assert_eq!(ach_props["include_bits"]["type"], "boolean");
         assert!(!ach_props.contains_key("query"));
         let ach_required = ach_schema["required"].as_array().unwrap();
         assert!(ach_required.iter().any(|v| v == "queries"));
+        assert!(!ach_required.iter().any(|v| v == "include_bits"));
+
+        // list_achievement_categories: all args optional
+        let list_cat_schema = schema_for("list_achievement_categories");
+        let list_cat_props = list_cat_schema["properties"].as_object().unwrap();
+        assert!(list_cat_props.contains_key("group"));
+        assert!(list_cat_props.contains_key("query"));
+        let list_cat_required = list_cat_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(list_cat_required.is_empty());
+
+        // get_achievement_category: required `category`, optional `only_incomplete`, `include_bits`, `force_refresh`
+        let get_cat_schema = schema_for("get_achievement_category");
+        let get_cat_props = get_cat_schema["properties"].as_object().unwrap();
+        assert_eq!(get_cat_props["category"]["type"], "string");
+        assert_eq!(get_cat_props["only_incomplete"]["type"], "boolean");
+        assert_eq!(get_cat_props["include_bits"]["type"], "boolean");
+        assert_eq!(get_cat_props["force_refresh"]["type"], "boolean");
+        let get_cat_required = get_cat_schema["required"].as_array().unwrap();
+        assert_eq!(get_cat_required, &vec![serde_json::json!("category")]);
 
         // get_daily_weekly_progress: optional `categories: Vec<String>`
         let dw_schema = schema_for("get_daily_weekly_progress");
@@ -837,7 +935,36 @@ mod tests {
         let achs: SearchAchievementsArgs =
             serde_json::from_str(r#"{"queries":["123","fractal"],"force_refresh":true}"#).unwrap();
         assert_eq!(achs.queries, vec!["123", "fractal"]);
+        assert!(achs.include_bits);
         assert!(achs.force_refresh);
+
+        let achs_null_bits: SearchAchievementsArgs =
+            serde_json::from_str(r#"{"queries":["123"],"include_bits":null}"#).unwrap();
+        assert!(achs_null_bits.include_bits);
+
+        let achs_no_bits: SearchAchievementsArgs =
+            serde_json::from_str(r#"{"queries":["123"],"include_bits":false}"#).unwrap();
+        assert!(!achs_no_bits.include_bits);
+
+        let list_cats_default: ListAchievementCategoriesArgs =
+            serde_json::from_str("{}").unwrap();
+        assert!(list_cats_default.group.is_none());
+        assert!(list_cats_default.query.is_none());
+
+        let get_cat_default: AchievementCategoryArgs =
+            serde_json::from_str(r#"{"category":"Wintersday Traditions"}"#).unwrap();
+        assert_eq!(get_cat_default.category, "Wintersday Traditions");
+        assert!(!get_cat_default.only_incomplete);
+        assert!(get_cat_default.include_bits);
+        assert!(!get_cat_default.force_refresh);
+
+        let get_cat_nulls: AchievementCategoryArgs = serde_json::from_str(
+            r#"{"category":"98","only_incomplete":null,"include_bits":null,"force_refresh":null}"#,
+        )
+        .unwrap();
+        assert!(!get_cat_nulls.only_incomplete);
+        assert!(get_cat_nulls.include_bits);
+        assert!(!get_cat_nulls.force_refresh);
 
         let default_refresh: RefreshArgs = serde_json::from_str("{}").unwrap();
         assert!(!default_refresh.force_refresh);
@@ -957,6 +1084,7 @@ mod tests {
             "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",
+            "get_achievement_category",
             "search_achievements",
         ] {
             let schema = schema_for(auth_tool);
@@ -976,7 +1104,12 @@ mod tests {
             );
         }
 
-        for public_tool in ["lookup_item", "get_tp_prices", "get_crafting_recipes"] {
+        for public_tool in [
+            "list_achievement_categories",
+            "lookup_item",
+            "get_tp_prices",
+            "get_crafting_recipes",
+        ] {
             let schema = schema_for(public_tool);
             let props = schema["properties"].as_object().unwrap();
             assert!(

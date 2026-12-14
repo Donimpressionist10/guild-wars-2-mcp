@@ -11,7 +11,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 - **Dual MCP Transports**:
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
-- **17 Official GW2 API v2 MCP Tools**:
+- **19 Official GW2 API v2 MCP Tools**:
   - **Account & Progression** *(requires GW2 API key; all tools cache authenticated responses locally for 150s and accept an optional `force_refresh: true` parameter to bypass the cache)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
@@ -24,9 +24,11 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `get_masteries` — unlocked Mastery tracks, unlocked/locked tiers, and Mastery Point balances per region (optionally filtered by `region` or `query`).
     - `get_legendary_armory` — unlocked Legendary Armory items with copy counts, max armory limits, and resolved item types/subtypes/weight classes (optionally filtered by `category` or `query`).
     - `get_trading_post_activity` — active buy orders, sell listings, and delivery box gold/items.
-    - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`).
-    - `search_achievements` — batch-search account achievement progress for one or more names or IDs (`queries`) in a single call.
-  - **Public Game Data** *(no API key required)*:
+    - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`; for `skins`, supports comma-separated numeric skin IDs or name substrings resolved via local `item_cache`).
+    - `search_achievements` — batch-search account achievement progress for one or more names or IDs (`queries`) in a single call, with tiers, AP earned/remaining, repeatable counts/caps, prerequisites, rewards, and resolved collection bits (`include_bits`).
+  - **Public Game Data** *(no API key required; tools that optionally enrich with account progress also accept `force_refresh: true`)*:
+    - `list_achievement_categories` — browse or search GW2 achievement groups and categories (`/v2/achievements/groups` and `/v2/achievements/categories`), optionally filtered by `group` or `query` (e.g. Festivals, Wintersday, Collections, Daily).
+    - `get_achievement_category` — get all achievements and collections in a category (by numeric ID or category name, including 0-progress achievements), with tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits (`only_incomplete`, `include_bits`); automatically annotates account progress and category AP summaries when an API key with `progression` scope is configured.
     - `get_daily_fractals` — today's active Daily and Daily Recommended Fractals (`/v2/achievements/categories/88`); automatically annotates account completion status and fractal level when an API key with `progression` scope is configured.
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
@@ -71,7 +73,7 @@ cp .env.example .env
 
 ## Syncing the Local Item Catalog (Optional, Recommended)
 
-Because the GW2 API v2 does not offer a server-side item name search endpoint, name-based calls to `lookup_item`, `get_tp_prices(item_names=...)`, and `get_crafting_recipes` resolve against your local SQLite `item_cache` (numeric item IDs always fetch live from `/v2/items`).
+Because the GW2 API v2 does not offer a server-side item name search endpoint, name-based calls to `lookup_item`, `get_tp_prices(item_names=...)`, `get_crafting_recipes`, and `check_unlocks(category="skins", query=...)` resolve against your local SQLite `item_cache` (numeric IDs always fetch live from `/v2/items` or `/v2/skins`).
 
 You can populate `item_cache` incrementally using the built-in polite, rate-limited sync command (safe to interrupt with `Ctrl+C` and resume later — already-cached IDs are skipped):
 

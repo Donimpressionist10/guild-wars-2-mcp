@@ -19,9 +19,14 @@ const TP_PRICE_TTL_SECS: i64 = 180;
 const RECIPE_TTL_SECS: i64 = 24 * 3600;
 const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
 const WIZARDS_VAULT_SEASON_TTL_SECS: i64 = 6 * 3600;
+const ACHIEVEMENT_CATALOG_TTL_SECS: i64 = 6 * 3600;
+const ACHIEVEMENT_DEF_CACHE_NS: &str = "ach_def_v2";
+const NEGATIVE_CACHE_TTL_SECS: i64 = 60;
 const DAILY_ROTATION_TTL_SECS: i64 = 300;
 const DAILY_FRACTALS_CATEGORY_ID: u64 = 88;
 const MAX_DAILY_WEEKLY_CATEGORIES_INPUT: usize = 32;
+const MAX_ACHIEVEMENT_QUERIES: usize = 50;
+const MAX_CATEGORY_EXPANDED_BITS: usize = 500;
 const SYNC_BATCH_SIZE: usize = 200;
 const SYNC_BATCH_DELAY: Duration = Duration::from_millis(250);
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -179,6 +184,8 @@ pub struct ItemInfo {
     pub chat_link: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_skin: Option<u64>,
     #[serde(default)]
     pub details: Option<serde_json::Value>,
 }
@@ -457,6 +464,19 @@ pub struct WizardsVaultShopListing {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementGroup {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub order: u32,
+    #[serde(default)]
+    pub categories: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AchievementCategory {
     pub id: u64,
     #[serde(default)]
@@ -464,7 +484,11 @@ pub struct AchievementCategory {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub order: u32,
+    #[serde(default)]
     pub achievements: Vec<u64>,
+    #[serde(default)]
+    pub tomorrow: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,9 +609,43 @@ pub struct AccountAchievement {
     pub done: bool,
     #[serde(default)]
     pub bits: Vec<u64>,
+    #[serde(default)]
+    pub repeated: Option<u32>,
+    #[serde(default)]
+    pub unlocked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementTier {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub points: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementReward {
+    #[serde(rename = "type", default)]
+    pub reward_type: String,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementBit {
+    #[serde(rename = "type", default)]
+    pub bit_type: String,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AchievementDef {
     pub id: u64,
     pub name: String,
@@ -597,8 +655,29 @@ pub struct AchievementDef {
     pub requirement: String,
     #[serde(default)]
     pub locked_text: String,
+    #[serde(rename = "type", default)]
+    pub achievement_type: String,
     #[serde(default)]
-    pub bits: Vec<serde_json::Value>,
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub tiers: Vec<AchievementTier>,
+    #[serde(default)]
+    pub prerequisites: Vec<u64>,
+    #[serde(default)]
+    pub rewards: Vec<AchievementReward>,
+    #[serde(default)]
+    pub bits: Vec<AchievementBit>,
+    #[serde(default)]
+    pub point_cap: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct AchievementResolutionContext {
+    items: HashMap<u64, ItemInfo>,
+    skins: HashMap<u64, String>,
+    minis: HashMap<u64, String>,
+    titles: HashMap<u64, String>,
+    prereq_defs: HashMap<u64, AchievementDef>,
 }
 
 // === Concise LLM-Friendly Summaries ===
@@ -822,7 +901,7 @@ impl Gw2Client {
         let keys: Vec<String> = unique.iter().map(u64::to_string).collect();
         let mut map: HashMap<u64, AchievementDef> = match self
             .cache
-            .get_json_many::<AchievementDef>("ach_def", &keys)
+            .get_json_many::<AchievementDef>(ACHIEVEMENT_DEF_CACHE_NS, &keys)
             .await
         {
             Ok(cached) => cached.into_values().map(|d| (d.id, d)).collect(),
@@ -857,7 +936,11 @@ impl Gw2Client {
                         .collect();
                     if let Err(err) = self
                         .cache
-                        .set_json_many("ach_def", &cache_entries, STATIC_DEF_TTL_SECS * 7)
+                        .set_json_many(
+                            ACHIEVEMENT_DEF_CACHE_NS,
+                            &cache_entries,
+                            STATIC_DEF_TTL_SECS * 7,
+                        )
                         .await
                     {
                         tracing::warn!(
@@ -875,6 +958,181 @@ impl Gw2Client {
         }
 
         Ok(map)
+    }
+
+    async fn get_all_achievement_groups(&self) -> Result<Vec<AchievementGroup>> {
+        let ttl = ACHIEVEMENT_CATALOG_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
+        self.get_cached_static_json(
+            "achievement_groups_all",
+            "/achievements/groups?ids=all",
+            ttl,
+            false,
+        )
+        .await
+    }
+
+    async fn get_all_achievement_categories(&self) -> Result<Vec<AchievementCategory>> {
+        let ttl = ACHIEVEMENT_CATALOG_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
+        match self
+            .cache
+            .get_json::<Vec<AchievementCategory>>("static", "achievement_categories_all")
+            .await
+        {
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to read achievement categories catalog from SQLite cache; fetching live"
+                );
+            }
+        }
+
+        let ids: Vec<u64> = self.get_json("/achievements/categories", None).await?;
+        let mut categories = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let ids_param = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            match self
+                .get_json::<Vec<AchievementCategory>>(
+                    &format!("/achievements/categories?ids={ids_param}"),
+                    None,
+                )
+                .await
+            {
+                Ok(fetched) => categories.extend(fetched),
+                Err(CoreError::ApiError { status: 404, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Err(err) = self
+            .cache
+            .set_json("static", "achievement_categories_all", &categories, ttl)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                "Failed to write achievement categories catalog to SQLite cache"
+            );
+        }
+        Ok(categories)
+    }
+
+    async fn resolve_achievement_context(
+        &self,
+        targets: &[(&AchievementDef, Option<&AccountAchievement>)],
+        known_defs: &HashMap<u64, AchievementDef>,
+        include_bits: bool,
+    ) -> AchievementResolutionContext {
+        let mut item_ids = Vec::new();
+        let mut skin_ids = Vec::new();
+        let mut mini_ids = Vec::new();
+        let mut title_ids = Vec::new();
+        let mut missing_prereq_ids = Vec::new();
+
+        for &(def, prog) in targets {
+            if should_include_bits(def, prog, include_bits) {
+                for bit in &def.bits {
+                    if let Some(id) = bit.id {
+                        match bit.bit_type.as_str() {
+                            "Item" => item_ids.push(id),
+                            "Skin" => skin_ids.push(id),
+                            "Minipet" => mini_ids.push(id),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            for reward in &def.rewards {
+                if let Some(id) = reward.id {
+                    match reward.reward_type.as_str() {
+                        "Item" => item_ids.push(id),
+                        "Title" => title_ids.push(id),
+                        _ => {}
+                    }
+                }
+            }
+
+            for &prereq_id in &def.prerequisites {
+                if !known_defs.contains_key(&prereq_id) {
+                    missing_prereq_ids.push(prereq_id);
+                }
+            }
+        }
+
+        let (items, skins, minis, titles, prereq_defs) = tokio::join!(
+            async {
+                if item_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_items_by_ids(&item_ids).await.unwrap_or_else(|err| {
+                        tracing::warn!(error = %err, "Failed to resolve achievement item IDs");
+                        HashMap::new()
+                    })
+                }
+            },
+            async {
+                if skin_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_named_defs_by_ids("skin_def", "/skins", &skin_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve achievement skin IDs");
+                            HashMap::new()
+                        })
+                }
+            },
+            async {
+                if mini_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_named_defs_by_ids("mini_def", "/minis", &mini_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve achievement mini IDs");
+                            HashMap::new()
+                        })
+                }
+            },
+            async {
+                if title_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_named_defs_by_ids("title_def", "/titles", &title_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve achievement title IDs");
+                            HashMap::new()
+                        })
+                }
+            },
+            async {
+                if missing_prereq_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_achievement_defs_by_ids(&missing_prereq_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve achievement prerequisite IDs");
+                            HashMap::new()
+                        })
+                }
+            },
+        );
+
+        AchievementResolutionContext {
+            items,
+            skins,
+            minis,
+            titles,
+            prereq_defs,
+        }
     }
 
     async fn get_named_defs_by_ids(
@@ -2587,12 +2845,150 @@ impl Gw2Client {
                 let unlocked_ids: Vec<u64> = self
                     .get_account_json("/account/skins", api_key, force_refresh)
                     .await?;
-                Ok(serde_json::json!({
+                let unlocked_set: HashSet<u64> = unlocked_ids.iter().copied().collect();
+
+                let Some(raw_q) = query.map(str::trim).filter(|q| !q.is_empty()) else {
+                    return Ok(serde_json::json!({
+                        "category": "skins",
+                        "total_unlocked": unlocked_set.len(),
+                        "note": "Pass comma-separated numeric skin IDs (e.g. \"6245,6246\") or a name substring (resolved via local item_cache `default_skin` and transmutation `details.skins`) in `query` to check specific skin unlocks.",
+                        "sample_count": unlocked_set.len(),
+                    }));
+                };
+
+                // Mode 1: comma-separated numeric skin IDs (live /v2/skins?ids=...)
+                let tokens: Vec<&str> = raw_q
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if tokens.is_empty() {
+                    return Ok(serde_json::json!({
+                        "category": "skins",
+                        "total_unlocked": unlocked_set.len(),
+                        "matches": [],
+                        "hint": "Provide one or more numeric skin IDs (comma-separated) or a non-empty skin/item name substring.",
+                    }));
+                }
+
+                let parsed_ids: Option<Vec<u64>> = tokens
+                    .iter()
+                    .map(|t| t.parse::<u64>().ok())
+                    .collect();
+
+                if let Some(ids) = parsed_ids {
+                    let mut seen = HashSet::new();
+                    let all_unique_ids: Vec<u64> =
+                        ids.into_iter().filter(|id| seen.insert(*id)).collect();
+                    let total_requested = all_unique_ids.len();
+                    let truncated = total_requested > 200;
+                    let unique_ids: Vec<u64> = all_unique_ids.into_iter().take(200).collect();
+
+                    let skin_names = self
+                        .get_named_defs_by_ids("skin_def", "/skins", &unique_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve skin names for check_unlocks");
+                            HashMap::new()
+                        });
+                    let matches: Vec<serde_json::Value> = unique_ids
+                        .iter()
+                        .map(|id| {
+                            let mut entry = serde_json::json!({
+                                "id": id,
+                                "unlocked": unlocked_set.contains(id),
+                            });
+                            if let Some(name) = skin_names.get(id) {
+                                entry["name"] = serde_json::Value::String(name.clone());
+                            }
+                            entry
+                        })
+                        .collect();
+                    let mut payload = serde_json::json!({
+                        "category": "skins",
+                        "total_unlocked": unlocked_set.len(),
+                        "matches": matches,
+                    });
+                    if truncated {
+                        payload["truncated"] = serde_json::Value::Bool(true);
+                        payload["total_requested_ids"] = serde_json::json!(total_requested);
+                    }
+                    return Ok(payload);
+                }
+
+                // Mode 2: name substring via local SQLite item_cache (top-level `default_skin`
+                // on Armor/Weapon/Back items and `details.skins` on Transmutation consumables),
+                // preserving search_items_by_name relevance order before truncating.
+                let cached_items = self.cache.search_items_by_name(raw_q, 100).await?;
+                let mut skin_ids: Vec<u64> = Vec::new();
+                let mut skin_id_to_item_name: HashMap<u64, String> = HashMap::new();
+                for item in cached_items {
+                    if let Some(skin_id) = item.default_skin
+                        && let std::collections::hash_map::Entry::Vacant(e) =
+                            skin_id_to_item_name.entry(skin_id)
+                    {
+                        e.insert(item.name.clone());
+                        skin_ids.push(skin_id);
+                    }
+                    if let Some(skins_arr) = item
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("skins"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for skin_id in skins_arr.iter().filter_map(|v| v.as_u64()) {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                skin_id_to_item_name.entry(skin_id)
+                            {
+                                e.insert(item.name.clone());
+                                skin_ids.push(skin_id);
+                            }
+                        }
+                    }
+                    if skin_ids.len() >= 50 {
+                        break;
+                    }
+                }
+                skin_ids.truncate(50);
+
+                let skin_names = if skin_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.get_named_defs_by_ids("skin_def", "/skins", &skin_ids)
+                        .await
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "Failed to resolve skin names from item_cache");
+                            HashMap::new()
+                        })
+                };
+
+                let matches: Vec<serde_json::Value> = skin_ids
+                    .iter()
+                    .map(|id| {
+                        let name = skin_names
+                            .get(id)
+                            .or_else(|| skin_id_to_item_name.get(id))
+                            .cloned()
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "id": id,
+                            "name": name,
+                            "unlocked": unlocked_set.contains(id),
+                        })
+                    })
+                    .collect();
+
+                let mut payload = serde_json::json!({
                     "category": "skins",
-                    "total_unlocked": unlocked_ids.len(),
-                    "note": "To check a specific skin, look up its skin ID via item details (lookup_item) or web search and check against unlocked skin IDs.",
-                    "sample_count": unlocked_ids.len(),
-                }))
+                    "total_unlocked": unlocked_set.len(),
+                    "matches": matches,
+                });
+                if skin_ids.is_empty() {
+                    payload["hint"] = serde_json::json!(
+                        "No skins matched via local SQLite item_cache (`default_skin` or transmutation `details.skins`). Pass comma-separated numeric skin IDs (e.g. from lookup_item or get_achievement_category) to check live, or run `guild-wars-2-mcp --sync-items` to populate the local catalog."
+                    );
+                }
+                Ok(payload)
             }
             _ => Err(CoreError::Other(format!(
                 "Unsupported unlock category '{category}'. Supported: mounts, dyes, minis, gliders, titles, outfits, skins."
@@ -2600,17 +2996,480 @@ impl Gw2Client {
         }
     }
 
+    /// Browse or filter Guild Wars 2 achievement groups and categories from
+    /// `/v2/achievements/groups` and `/v2/achievements/categories`.
+    /// Public endpoint (no API key required).
+    pub async fn list_achievement_categories(
+        &self,
+        group: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let (groups, categories) = tokio::try_join!(
+            self.get_all_achievement_groups(),
+            self.get_all_achievement_categories(),
+        )?;
+
+        let cat_by_id: HashMap<u64, &AchievementCategory> =
+            categories.iter().map(|c| (c.id, c)).collect();
+
+        let group_filter = group
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty());
+        let query_filter = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+
+        let mut sorted_groups = groups;
+        sorted_groups.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+
+        let mut assigned_cat_ids: HashSet<u64> = HashSet::new();
+        let mut out_groups: Vec<serde_json::Value> = Vec::new();
+        let mut total_categories = 0usize;
+
+        for grp in &sorted_groups {
+            for &cid in &grp.categories {
+                assigned_cat_ids.insert(cid);
+            }
+
+            if let Some(ref gf) = group_filter
+                && !grp.name.to_lowercase().contains(gf)
+                && !grp.id.eq_ignore_ascii_case(gf)
+            {
+                continue;
+            }
+
+            let group_matches_query = query_filter
+                .as_ref()
+                .map(|qf| {
+                    grp.name.to_lowercase().contains(qf)
+                        || grp.description.to_lowercase().contains(qf)
+                })
+                .unwrap_or(false);
+
+            let mut grp_cats: Vec<&AchievementCategory> = grp
+                .categories
+                .iter()
+                .filter_map(|cid| cat_by_id.get(cid).copied())
+                .filter(|cat| {
+                    if let Some(ref qf) = query_filter {
+                        group_matches_query
+                            || cat.name.to_lowercase().contains(qf)
+                            || cat.description.to_lowercase().contains(qf)
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+
+            grp_cats.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+            if query_filter.is_some() && grp_cats.is_empty() {
+                continue;
+            }
+
+            total_categories += grp_cats.len();
+            let cats_json: Vec<serde_json::Value> = grp_cats
+                .into_iter()
+                .map(|cat| {
+                    let mut obj = serde_json::json!({
+                        "id": cat.id,
+                        "name": cat.name,
+                        "achievement_count": cat.achievements.len(),
+                    });
+                    if !cat.description.is_empty() {
+                        obj["description"] = serde_json::Value::String(cat.description.clone());
+                    }
+                    obj
+                })
+                .collect();
+
+            let mut grp_json = serde_json::json!({
+                "id": grp.id,
+                "name": grp.name,
+                "categories": cats_json,
+            });
+            if !grp.description.is_empty() {
+                grp_json["description"] = serde_json::Value::String(grp.description.clone());
+            }
+            out_groups.push(grp_json);
+        }
+
+        // Surface any ungrouped categories that match the query when no specific group filter is set
+        if group_filter.is_none() {
+            let mut ungrouped: Vec<&AchievementCategory> = categories
+                .iter()
+                .filter(|c| !assigned_cat_ids.contains(&c.id))
+                .filter(|cat| {
+                    if let Some(ref qf) = query_filter {
+                        cat.name.to_lowercase().contains(qf)
+                            || cat.description.to_lowercase().contains(qf)
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            ungrouped.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+            if !ungrouped.is_empty() {
+                total_categories += ungrouped.len();
+                let cats_json: Vec<serde_json::Value> = ungrouped
+                    .into_iter()
+                    .map(|cat| {
+                        let mut obj = serde_json::json!({
+                            "id": cat.id,
+                            "name": cat.name,
+                            "achievement_count": cat.achievements.len(),
+                        });
+                        if !cat.description.is_empty() {
+                            obj["description"] =
+                                serde_json::Value::String(cat.description.clone());
+                        }
+                        obj
+                    })
+                    .collect();
+                out_groups.push(serde_json::json!({
+                    "id": "ungrouped",
+                    "name": "Ungrouped",
+                    "categories": cats_json,
+                }));
+            }
+        }
+
+        Ok(serde_json::json!({
+            "group_count": out_groups.len(),
+            "category_count": total_categories,
+            "groups": out_groups,
+        }))
+    }
+
+    /// Fetch all achievements and collections in a GW2 achievement category (by numeric category ID
+    /// or category name substring), including unstarted (0-progress) achievements, tiers, AP
+    /// earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits.
+    /// Works without an API key; when an API key with `progression` scope is configured, joins
+    /// `/v2/account/achievements` to annotate progress and compute category AP summaries.
+    pub async fn get_achievement_category(
+        &self,
+        api_key: Option<&str>,
+        category: &str,
+        only_incomplete: bool,
+        include_bits: bool,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value> {
+        let trimmed = category.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Other(
+                "Category ID or name cannot be empty. Call list_achievement_categories to browse available categories."
+                    .into(),
+            ));
+        }
+
+        // Resolve category ID (either direct numeric ID or via cached categories catalog)
+        let category_id: u64 = if let Ok(id) = trimmed.parse::<u64>() {
+            id
+        } else {
+            let all_cats = self.get_all_achievement_categories().await?;
+            let needle = trimmed.to_lowercase();
+
+            let mut exact_matches: Vec<&AchievementCategory> = all_cats
+                .iter()
+                .filter(|c| c.name.to_lowercase() == needle)
+                .collect();
+            exact_matches.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+            let candidates: Vec<&AchievementCategory> = if !exact_matches.is_empty() {
+                exact_matches
+            } else {
+                let mut substr_matches: Vec<&AchievementCategory> = all_cats
+                    .iter()
+                    .filter(|c| c.name.to_lowercase().contains(&needle))
+                    .collect();
+                substr_matches.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+                substr_matches
+            };
+
+            match candidates.len() {
+                0 => {
+                    return Err(CoreError::NotFound(format!(
+                        "No achievement category matching '{trimmed}'. Call list_achievement_categories to browse available categories."
+                    )));
+                }
+                1 => candidates[0].id,
+                _ => {
+                    // Best-effort group lookup so callers can distinguish Historical vs current categories
+                    let group_by_cat: HashMap<u64, String> = match self.get_all_achievement_groups().await {
+                        Ok(groups) => {
+                            let mut map = HashMap::new();
+                            for g in groups {
+                                for cid in g.categories {
+                                    map.entry(cid).or_insert_with(|| g.name.clone());
+                                }
+                            }
+                            map
+                        }
+                        Err(_) => HashMap::new(),
+                    };
+                    let listing: Vec<String> = candidates
+                        .iter()
+                        .take(15)
+                        .map(|c| match group_by_cat.get(&c.id) {
+                            Some(gname) => format!("{} (id: {}, group: {})", c.name, c.id, gname),
+                            None => format!("{} (id: {})", c.name, c.id),
+                        })
+                        .collect();
+                    return Err(CoreError::Other(format!(
+                        "Ambiguous achievement category '{trimmed}' matched {} categories: {}. Pass the numeric category ID to disambiguate.",
+                        candidates.len(),
+                        listing.join(", ")
+                    )));
+                }
+            }
+        };
+
+        let cat_path = format!("/achievements/categories/{category_id}");
+        let cat_cache_key = format!("ach_category_{category_id}");
+        let cat_404_key = format!("ach_category_404_{category_id}");
+        let rotation_ttl = DAILY_ROTATION_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
+        let trimmed_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+
+        let category_fut = async {
+            if let Ok(Some(true)) = self.cache.get_json::<bool>("static", &cat_404_key).await {
+                return Err(CoreError::NotFound(format!(
+                    "Achievement category ID {category_id} not found."
+                )));
+            }
+            let cat: AchievementCategory = match self
+                .get_cached_static_json(&cat_cache_key, &cat_path, rotation_ttl, false)
+                .await
+            {
+                Ok(c) => c,
+                Err(CoreError::ApiError { status: 404, .. }) => {
+                    let _ = self
+                        .cache
+                        .set_json("static", &cat_404_key, &true, NEGATIVE_CACHE_TTL_SECS)
+                        .await;
+                    return Err(CoreError::NotFound(format!(
+                        "Achievement category ID {category_id} not found."
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            let defs_by_id = self.get_achievement_defs_by_ids(&cat.achievements).await?;
+            Ok::<_, CoreError>((cat, defs_by_id))
+        };
+
+        let account_fut = async {
+            let mut progress_map: Option<HashMap<u64, AccountAchievement>> = None;
+            let mut account_progress_note: Option<String> = None;
+
+            if let Some(key) = trimmed_key {
+                match self
+                    .ensure_permissions(key, &["progression"], force_refresh)
+                    .await
+                {
+                    Ok(_) => {
+                        match self
+                            .get_account_json::<Vec<AccountAchievement>>(
+                                "/account/achievements",
+                                key,
+                                force_refresh,
+                            )
+                            .await
+                        {
+                            Ok(achs) => {
+                                progress_map =
+                                    Some(achs.into_iter().map(|a| (a.id, a)).collect());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Failed to fetch /account/achievements for achievement category"
+                                );
+                                account_progress_note = Some(format!(
+                                    "Could not load account achievement progress: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(CoreError::MissingPermission(scope)) => {
+                        account_progress_note = Some(format!(
+                            "API key is missing '{scope}' permission; returning public category achievements without account progress."
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to validate API key for achievement category progress"
+                        );
+                        account_progress_note = Some(format!(
+                            "Could not validate API key for progress; returning public category achievements only ({err})."
+                        ));
+                    }
+                }
+            }
+
+            (progress_map, account_progress_note)
+        };
+
+        let (cat_res, (progress_map, account_progress_note)) =
+            tokio::join!(category_fut, account_fut);
+        let (cat, defs_by_id) = cat_res?;
+
+        // Deduplicate category achievements while preserving official category order
+        let mut seen_ids = HashSet::new();
+        let ordered_defs: Vec<&AchievementDef> = cat
+            .achievements
+            .iter()
+            .filter(|id| seen_ids.insert(**id))
+            .filter_map(|id| defs_by_id.get(id))
+            .collect();
+
+        let include_account_progress = progress_map.is_some();
+
+        // Compute category-level summary across ALL achievements in the category before filtering
+        let mut completed_count = 0usize;
+        let mut in_progress_count = 0usize;
+        let mut not_started_count = 0usize;
+        let mut earned_ap = 0u32;
+        let mut remaining_ap = 0u32;
+        let mut has_uncapped_repeatable_ap = false;
+
+        if let Some(ref pmap) = progress_map {
+            for &def in &ordered_defs {
+                let prog = pmap.get(&def.id);
+                let (earned, remaining) = compute_achievement_points(def, prog);
+                earned_ap = earned_ap.saturating_add(earned);
+                match remaining {
+                    Some(rem) => remaining_ap = remaining_ap.saturating_add(rem),
+                    None => has_uncapped_repeatable_ap = true,
+                }
+
+                if is_achievement_fully_complete(def, prog) {
+                    completed_count += 1;
+                } else if prog.is_some_and(|p| {
+                    p.done
+                        || p.current.unwrap_or(0) > 0
+                        || !p.bits.is_empty()
+                        || p.repeated.unwrap_or(0) > 0
+                }) {
+                    in_progress_count += 1;
+                } else {
+                    not_started_count += 1;
+                }
+            }
+        }
+
+        // Apply optional `only_incomplete` filter when account progress is available
+        let filtered_targets: Vec<(&AchievementDef, Option<&AccountAchievement>)> = ordered_defs
+            .iter()
+            .filter_map(|&def| {
+                let prog = progress_map.as_ref().and_then(|pm| pm.get(&def.id));
+                if only_incomplete
+                    && include_account_progress
+                    && is_achievement_fully_complete(def, prog)
+                {
+                    return None;
+                }
+                Some((def, prog))
+            })
+            .collect();
+
+        // Safeguard against rate-limit amplification and huge JSON payloads on giant collection categories
+        let candidate_bits_count: usize = filtered_targets
+            .iter()
+            .filter(|&&(def, prog)| should_include_bits(def, prog, include_bits))
+            .map(|&(def, _)| def.bits.len())
+            .sum();
+        let (effective_include_bits, bits_omitted_reason) =
+            if include_bits && candidate_bits_count > MAX_CATEGORY_EXPANDED_BITS {
+                (
+                    false,
+                    Some(format!(
+                        "Category has {candidate_bits_count} expandable collection bits across {} achievements (limit: {MAX_CATEGORY_EXPANDED_BITS}). Pass only_incomplete: true (with an API key) or inspect specific achievement IDs with search_achievements.",
+                        filtered_targets.len()
+                    )),
+                )
+            } else {
+                (include_bits, None)
+            };
+
+        let ctx = self
+            .resolve_achievement_context(&filtered_targets, &defs_by_id, effective_include_bits)
+            .await;
+
+        let achievements_json: Vec<serde_json::Value> = filtered_targets
+            .iter()
+            .map(|&(def, prog)| {
+                format_achievement_status(
+                    def,
+                    prog,
+                    include_account_progress,
+                    effective_include_bits,
+                    progress_map.as_ref(),
+                    &defs_by_id,
+                    &ctx,
+                )
+            })
+            .collect();
+
+        let effective_only_incomplete = only_incomplete && include_account_progress;
+        let mut payload = serde_json::json!({
+            "category_id": cat.id,
+            "name": cat.name,
+            "description": cat.description,
+            "total_achievements": ordered_defs.len(),
+            "returned_achievements": achievements_json.len(),
+            "only_incomplete": effective_only_incomplete,
+            "account_progress_included": include_account_progress,
+            "achievements": achievements_json,
+        });
+
+        if only_incomplete && !include_account_progress {
+            payload["only_incomplete_note"] = serde_json::json!(
+                "only_incomplete requires account progress ('progression' scope); returning all category achievements."
+            );
+        }
+        if let Some(reason) = bits_omitted_reason {
+            payload["bits_omitted_reason"] = serde_json::Value::String(reason);
+        }
+
+        if include_account_progress {
+            payload["summary"] = serde_json::json!({
+                "completed_count": completed_count,
+                "in_progress_count": in_progress_count,
+                "not_started_count": not_started_count,
+                "earned_ap": earned_ap,
+                "remaining_ap": remaining_ap,
+                "has_uncapped_repeatable_ap": has_uncapped_repeatable_ap,
+            });
+        }
+        if !cat.tomorrow.is_empty() {
+            payload["tomorrow_achievement_ids"] = serde_json::json!(cat.tomorrow);
+        }
+        if let Some(note) = account_progress_note {
+            payload["account_progress_note"] = serde_json::Value::String(note);
+        }
+
+        Ok(payload)
+    }
+
     /// Check account achievement progress for one or more achievement IDs or name filters
     /// (against in-progress/completed achievements). Fetches `/account/achievements` once and
-    /// returns grouped matches per query.
+    /// returns grouped matches per query with full metadata (tiers, AP, repeats, prerequisites,
+    /// rewards, and optionally resolved collection bits).
     pub async fn search_achievements<S: AsRef<str>>(
         &self,
         api_key: &str,
         queries: &[S],
+        include_bits: bool,
         force_refresh: bool,
     ) -> Result<Vec<AchievementQueryResult>> {
         if queries.is_empty() {
             return Ok(Vec::new());
+        }
+        if queries.len() > MAX_ACHIEVEMENT_QUERIES {
+            return Err(CoreError::Other(format!(
+                "Too many achievement queries ({}); maximum is {MAX_ACHIEVEMENT_QUERIES} per call.",
+                queries.len()
+            )));
         }
 
         self.ensure_permissions(api_key, &["progression"], force_refresh)
@@ -2627,6 +3486,9 @@ impl Gw2Client {
 
         for q in queries {
             let trimmed = q.as_ref().trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if let Ok(id) = trimmed.parse::<u64>() {
                 if numeric_seen.insert(id) {
                     numeric_ids.push(id);
@@ -2656,7 +3518,7 @@ impl Gw2Client {
                 .collect();
             let cached_tracked = self
                 .cache
-                .get_json_many::<AchievementDef>("ach_def", &uncached_keys)
+                .get_json_many::<AchievementDef>(ACHIEVEMENT_DEF_CACHE_NS, &uncached_keys)
                 .await
                 .unwrap_or_default();
 
@@ -2688,7 +3550,11 @@ impl Gw2Client {
                         .collect();
                     let _ = self
                         .cache
-                        .set_json_many("ach_def", &cache_entries, STATIC_DEF_TTL_SECS * 7)
+                        .set_json_many(
+                            ACHIEVEMENT_DEF_CACHE_NS,
+                            &cache_entries,
+                            STATIC_DEF_TTL_SECS * 7,
+                        )
                         .await;
                     tracked_defs.extend(fetched);
                 }
@@ -2697,11 +3563,30 @@ impl Gw2Client {
             tracked_defs.sort_by_key(|d| d.id);
         }
 
+        // Collect all matched achievements across queries to resolve bits/rewards/prereqs in one batch
+        let mut known_defs: HashMap<u64, AchievementDef> = defs_by_id.clone();
+        for def in &tracked_defs {
+            known_defs.entry(def.id).or_insert_with(|| def.clone());
+        }
+
+        let matched_defs: Vec<&AchievementDef> =
+            collect_matched_achievement_defs(&defs_by_id, &tracked_defs, queries);
+        let targets: Vec<(&AchievementDef, Option<&AccountAchievement>)> = matched_defs
+            .into_iter()
+            .map(|def| (def, progress_map.get(&def.id)))
+            .collect();
+        let ctx = self
+            .resolve_achievement_context(&targets, &known_defs, include_bits)
+            .await;
+
         Ok(match_achievements_batch(
             &progress_map,
             &defs_by_id,
             &tracked_defs,
             queries,
+            include_bits,
+            &known_defs,
+            &ctx,
         ))
     }
 
@@ -4096,11 +4981,184 @@ fn match_owned_items_batch<S: AsRef<str>>(
         .collect()
 }
 
+fn is_repeatable_achievement(def: &AchievementDef) -> bool {
+    def.flags.iter().any(|f| f == "Repeatable")
+}
+
+fn normalized_point_cap(def: &AchievementDef) -> Option<u32> {
+    def.point_cap
+        .filter(|&cap| cap > 0)
+        .and_then(|cap| u32::try_from(cap).ok())
+}
+
+fn should_include_bits(
+    def: &AchievementDef,
+    prog: Option<&AccountAchievement>,
+    include_bits: bool,
+) -> bool {
+    if !include_bits || def.bits.is_empty() {
+        return false;
+    }
+    if is_achievement_fully_complete(def, prog) {
+        return false;
+    }
+    true
+}
+
+/// Compute `(earned_points, remaining_points)` for an achievement given optional account progress.
+/// Returns `remaining_points = None` only for uncapped repeatable achievements with non-zero AP.
+fn compute_achievement_points(
+    def: &AchievementDef,
+    prog: Option<&AccountAchievement>,
+) -> (u32, Option<u32>) {
+    let max_per_completion: u32 = def
+        .tiers
+        .iter()
+        .fold(0u32, |acc, t| acc.saturating_add(t.points));
+    let is_repeatable = is_repeatable_achievement(def);
+    let point_cap = normalized_point_cap(def);
+
+    let earned = match prog {
+        None => 0,
+        Some(p) => {
+            let cur = p.current.unwrap_or(0);
+            let tier_points_for_cur: u32 = def
+                .tiers
+                .iter()
+                .filter(|t| cur >= t.count)
+                .fold(0u32, |acc, t| acc.saturating_add(t.points));
+
+            if is_repeatable {
+                if let Some(repeats) = p.repeated {
+                    // When GW2 reports current == max (or >= highest tier) alongside repeated > 0,
+                    // that completed cycle is already counted in `repeated`.
+                    let max_tier_count = def.tiers.iter().map(|t| t.count).max().unwrap_or(0);
+                    let cycle_already_counted = repeats > 0
+                        && max_tier_count > 0
+                        && cur >= max_tier_count
+                        && p.max.is_none_or(|m| m == 0 || cur >= m);
+                    let in_progress_points = if cycle_already_counted {
+                        0
+                    } else {
+                        tier_points_for_cur
+                    };
+                    let raw = repeats
+                        .saturating_mul(max_per_completion)
+                        .saturating_add(in_progress_points);
+                    match point_cap {
+                        Some(cap) => raw.min(cap),
+                        None => raw,
+                    }
+                } else if p.done {
+                    let raw = max_per_completion;
+                    match point_cap {
+                        Some(cap) => raw.min(cap),
+                        None => raw,
+                    }
+                } else {
+                    match point_cap {
+                        Some(cap) => tier_points_for_cur.min(cap),
+                        None => tier_points_for_cur,
+                    }
+                }
+            } else if p.done {
+                max_per_completion
+            } else {
+                tier_points_for_cur.min(max_per_completion)
+            }
+        }
+    };
+
+    let remaining = if is_repeatable {
+        if let Some(cap) = point_cap {
+            Some(cap.saturating_sub(earned))
+        } else if max_per_completion == 0 {
+            Some(0)
+        } else {
+            None
+        }
+    } else {
+        Some(max_per_completion.saturating_sub(earned))
+    };
+
+    (earned, remaining)
+}
+
+fn is_achievement_fully_complete(
+    def: &AchievementDef,
+    prog: Option<&AccountAchievement>,
+) -> bool {
+    let Some(p) = prog else {
+        return false;
+    };
+    if is_repeatable_achievement(def) {
+        if normalized_point_cap(def).is_some() {
+            let (_, remaining) = compute_achievement_points(def, Some(p));
+            matches!(remaining, Some(0))
+        } else {
+            let max_per_completion: u32 = def
+                .tiers
+                .iter()
+                .fold(0u32, |acc, t| acc.saturating_add(t.points));
+            if max_per_completion == 0 {
+                p.done || p.repeated.unwrap_or(0) > 0
+            } else {
+                false
+            }
+        }
+    } else {
+        p.done
+    }
+}
+
+fn collect_matched_achievement_defs<'a, S: AsRef<str>>(
+    defs_by_id: &'a HashMap<u64, AchievementDef>,
+    tracked_defs: &'a [AchievementDef],
+    queries: &[S],
+) -> Vec<&'a AchievementDef> {
+    let mut seen = HashSet::new();
+    let mut matched = Vec::new();
+    for raw_query in queries {
+        let trimmed = raw_query.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(id) = trimmed.parse::<u64>() {
+            if let Some(def) = defs_by_id.get(&id)
+                && seen.insert(def.id)
+            {
+                matched.push(def);
+            }
+        } else {
+            let needle = trimmed.to_lowercase();
+            let mut count = 0usize;
+            for def in tracked_defs {
+                if def.name.to_lowercase().contains(&needle)
+                    || def.description.to_lowercase().contains(&needle)
+                    || def.requirement.to_lowercase().contains(&needle)
+                {
+                    if seen.insert(def.id) {
+                        matched.push(def);
+                    }
+                    count += 1;
+                    if count >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    matched
+}
+
 fn match_achievements_batch<S: AsRef<str>>(
     progress_map: &HashMap<u64, AccountAchievement>,
     defs_by_id: &HashMap<u64, AchievementDef>,
     tracked_defs: &[AchievementDef],
     queries: &[S],
+    include_bits: bool,
+    known_defs: &HashMap<u64, AchievementDef>,
+    ctx: &AchievementResolutionContext,
 ) -> Vec<AchievementQueryResult> {
     queries
         .iter()
@@ -4108,10 +5166,22 @@ fn match_achievements_batch<S: AsRef<str>>(
             let query = raw_query.as_ref().to_string();
             let trimmed = query.trim();
 
-            let matches = if let Ok(id) = trimmed.parse::<u64>() {
+            let matches = if trimmed.is_empty() {
+                Vec::new()
+            } else if let Ok(id) = trimmed.parse::<u64>() {
                 defs_by_id
                     .get(&id)
-                    .map(|def| vec![format_achievement_status(def, progress_map.get(&def.id))])
+                    .map(|def| {
+                        vec![format_achievement_status(
+                            def,
+                            progress_map.get(&def.id),
+                            true,
+                            include_bits,
+                            Some(progress_map),
+                            known_defs,
+                            ctx,
+                        )]
+                    })
                     .unwrap_or_default()
             } else {
                 let needle = trimmed.to_lowercase();
@@ -4121,7 +5191,15 @@ fn match_achievements_batch<S: AsRef<str>>(
                         || def.description.to_lowercase().contains(&needle)
                         || def.requirement.to_lowercase().contains(&needle)
                     {
-                        matched.push(format_achievement_status(def, progress_map.get(&def.id)));
+                        matched.push(format_achievement_status(
+                            def,
+                            progress_map.get(&def.id),
+                            true,
+                            include_bits,
+                            Some(progress_map),
+                            known_defs,
+                            ctx,
+                        ));
                         if matched.len() >= 20 {
                             break;
                         }
@@ -4143,18 +5221,211 @@ fn match_achievements_batch<S: AsRef<str>>(
 fn format_achievement_status(
     def: &AchievementDef,
     prog: Option<&AccountAchievement>,
+    include_account_progress: bool,
+    include_bits: bool,
+    progress_map: Option<&HashMap<u64, AccountAchievement>>,
+    known_defs: &HashMap<u64, AchievementDef>,
+    ctx: &AchievementResolutionContext,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let is_repeatable = is_repeatable_achievement(def);
+    let max_points_per_completion: u32 = def
+        .tiers
+        .iter()
+        .fold(0u32, |acc, t| acc.saturating_add(t.points));
+    let point_cap = normalized_point_cap(def);
+    let ach_type = if def.achievement_type.is_empty() {
+        "Default"
+    } else {
+        def.achievement_type.as_str()
+    };
+
+    let mut obj = serde_json::json!({
         "id": def.id,
         "name": def.name,
         "description": def.description,
         "requirement": def.requirement,
-        "done": prog.map(|p| p.done).unwrap_or(false),
-        "current": prog.and_then(|p| p.current),
-        "max": prog.and_then(|p| p.max),
-        "completed_bits_count": prog.map(|p| p.bits.len()).unwrap_or(0),
+        "type": ach_type,
+        "flags": def.flags,
+        "repeatable": is_repeatable,
+        "tiers": def.tiers,
+        "max_points_per_completion": max_points_per_completion,
         "total_bits_count": def.bits.len(),
-    })
+    });
+
+    if let Some(cap) = point_cap {
+        obj["point_cap"] = serde_json::json!(cap);
+    }
+    if !def.locked_text.is_empty() {
+        obj["locked_text"] = serde_json::Value::String(def.locked_text.clone());
+    }
+
+    if include_account_progress {
+        let all_bits_implicitly_done = prog.is_some_and(|p| {
+            p.done && !is_repeatable && p.bits.is_empty() && !def.bits.is_empty()
+        });
+        let completed_bits_count = if all_bits_implicitly_done {
+            prog.and_then(|p| p.max)
+                .and_then(|m| usize::try_from(m).ok())
+                .filter(|&m| m > 0)
+                .map(|m| def.bits.len().min(m))
+                .unwrap_or(def.bits.len())
+        } else {
+            prog.map(|p| p.bits.len()).unwrap_or(0)
+        };
+        let (earned_points, remaining_points) = compute_achievement_points(def, prog);
+
+        obj["done"] = serde_json::json!(prog.map(|p| p.done).unwrap_or(false));
+        obj["current"] = serde_json::json!(prog.and_then(|p| p.current));
+        obj["max"] = serde_json::json!(prog.and_then(|p| p.max));
+        obj["completed_bits_count"] = serde_json::json!(completed_bits_count);
+        obj["earned_points"] = serde_json::json!(earned_points);
+        obj["remaining_points"] = serde_json::json!(remaining_points);
+        if let Some(repeated) = prog.and_then(|p| p.repeated) {
+            obj["repeated"] = serde_json::json!(repeated);
+        }
+        if let Some(unlocked) = prog.and_then(|p| p.unlocked) {
+            obj["unlocked"] = serde_json::json!(unlocked);
+        }
+    }
+
+    if !def.prerequisites.is_empty() {
+        let prereqs: Vec<serde_json::Value> = def
+            .prerequisites
+            .iter()
+            .map(|pid| {
+                let name = known_defs
+                    .get(pid)
+                    .or_else(|| ctx.prereq_defs.get(pid))
+                    .map(|d| d.name.clone());
+                let mut entry = serde_json::json!({ "id": pid });
+                if let Some(n) = name {
+                    entry["name"] = serde_json::Value::String(n);
+                }
+                if include_account_progress {
+                    let done = progress_map
+                        .and_then(|pm| pm.get(pid))
+                        .map(|p| p.done)
+                        .unwrap_or(false);
+                    entry["done"] = serde_json::Value::Bool(done);
+                }
+                entry
+            })
+            .collect();
+        obj["prerequisites"] = serde_json::Value::Array(prereqs);
+    }
+
+    if !def.rewards.is_empty() {
+        let rewards: Vec<serde_json::Value> = def
+            .rewards
+            .iter()
+            .map(|r| match r.reward_type.as_str() {
+                "Item" => {
+                    let mut entry = serde_json::json!({
+                        "type": "Item",
+                        "id": r.id,
+                        "count": r.count.unwrap_or(1),
+                    });
+                    if let Some(id) = r.id
+                        && let Some(item) = ctx.items.get(&id)
+                    {
+                        entry["name"] = serde_json::Value::String(item.name.clone());
+                    }
+                    entry
+                }
+                "Title" => {
+                    let mut entry = serde_json::json!({
+                        "type": "Title",
+                        "id": r.id,
+                    });
+                    if let Some(id) = r.id
+                        && let Some(name) = ctx.titles.get(&id)
+                    {
+                        entry["name"] = serde_json::Value::String(name.clone());
+                    }
+                    entry
+                }
+                "Coins" => {
+                    let count = r.count.unwrap_or(0);
+                    serde_json::json!({
+                        "type": "Coins",
+                        "count": count,
+                        "formatted": format_coins(i64::try_from(count).unwrap_or(i64::MAX)),
+                    })
+                }
+                "Mastery" => {
+                    let mut entry = serde_json::json!({
+                        "type": "Mastery",
+                    });
+                    if let Some(id) = r.id {
+                        entry["id"] = serde_json::json!(id);
+                    }
+                    if let Some(ref region) = r.region {
+                        entry["region"] = serde_json::Value::String(region.clone());
+                    }
+                    entry
+                }
+                other => {
+                    let mut entry = serde_json::json!({ "type": other });
+                    if let Some(id) = r.id {
+                        entry["id"] = serde_json::json!(id);
+                    }
+                    if let Some(count) = r.count {
+                        entry["count"] = serde_json::json!(count);
+                    }
+                    entry
+                }
+            })
+            .collect();
+        obj["rewards"] = serde_json::Value::Array(rewards);
+    }
+
+    if should_include_bits(def, prog, include_bits) {
+        let completed_set: HashSet<u64> = prog
+            .map(|p| p.bits.iter().copied().collect())
+            .unwrap_or_default();
+
+        let bits_json: Vec<serde_json::Value> = def
+            .bits
+            .iter()
+            .enumerate()
+            .map(|(idx, bit)| {
+                let bit_type = if bit.bit_type.is_empty() {
+                    "Unknown"
+                } else {
+                    bit.bit_type.as_str()
+                };
+                let mut entry = serde_json::json!({
+                    "index": idx,
+                    "type": bit_type,
+                });
+                if let Some(id) = bit.id {
+                    entry["id"] = serde_json::json!(id);
+                    let resolved_name = match bit.bit_type.as_str() {
+                        "Item" => ctx.items.get(&id).map(|i| i.name.as_str()),
+                        "Skin" => ctx.skins.get(&id).map(String::as_str),
+                        "Minipet" => ctx.minis.get(&id).map(String::as_str),
+                        _ => None,
+                    };
+                    if let Some(name) = resolved_name {
+                        entry["name"] = serde_json::Value::String(name.to_string());
+                    }
+                }
+                if let Some(ref text) = bit.text
+                    && !text.is_empty()
+                {
+                    entry["text"] = serde_json::Value::String(text.clone());
+                }
+                if include_account_progress {
+                    let bit_done = completed_set.contains(&(idx as u64));
+                    entry["done"] = serde_json::Value::Bool(bit_done);
+                }
+                entry
+            })
+            .collect();
+        obj["bits"] = serde_json::Value::Array(bits_json);
+    }
+
+    obj
 }
 
 fn encode_path_segment(segment: &str) -> String {
@@ -4547,6 +5818,7 @@ mod tests {
             vendor_value,
             chat_link: None,
             flags: flags.iter().map(|s| s.to_string()).collect(),
+            default_skin: None,
             details: None,
         }
     }
@@ -5062,6 +6334,8 @@ mod tests {
                 max: Some(5),
                 done: false,
                 bits: vec![0, 1, 2],
+                repeated: None,
+                unlocked: None,
             },
         );
         progress_map.insert(
@@ -5072,6 +6346,8 @@ mod tests {
                 max: Some(1),
                 done: true,
                 bits: vec![],
+                repeated: None,
+                unlocked: None,
             },
         );
 
@@ -5080,30 +6356,27 @@ mod tests {
             name: "Fractal Initiate".into(),
             description: "Complete fractal scales.".into(),
             requirement: "Complete 5 fractals.".into(),
-            locked_text: String::new(),
             bits: vec![
-                serde_json::json!({"type": "Text"}),
-                serde_json::json!({"type": "Text"}),
-                serde_json::json!({"type": "Text"}),
-                serde_json::json!({"type": "Text"}),
-                serde_json::json!({"type": "Text"}),
+                AchievementBit { bit_type: "Text".into(), id: None, text: Some("Scale 1".into()) },
+                AchievementBit { bit_type: "Text".into(), id: None, text: Some("Scale 2".into()) },
+                AchievementBit { bit_type: "Text".into(), id: None, text: Some("Scale 3".into()) },
+                AchievementBit { bit_type: "Text".into(), id: None, text: Some("Scale 4".into()) },
+                AchievementBit { bit_type: "Text".into(), id: None, text: Some("Scale 5".into()) },
             ],
+            ..Default::default()
         };
         let def_200 = AchievementDef {
             id: 200,
             name: "Legendary Crafter".into(),
             description: "Forge a legendary weapon.".into(),
             requirement: "Bind a legendary weapon.".into(),
-            locked_text: String::new(),
-            bits: vec![],
+            ..Default::default()
         };
         let def_300 = AchievementDef {
             id: 300,
             name: "Untracked Fractal Master".into(),
             description: "Not started yet.".into(),
-            requirement: String::new(),
-            locked_text: String::new(),
-            bits: vec![],
+            ..Default::default()
         };
 
         let mut defs_by_id = HashMap::new();
@@ -5111,12 +6384,16 @@ mod tests {
         defs_by_id.insert(300, def_300);
 
         let tracked_defs = vec![def_100, def_200];
+        let ctx = AchievementResolutionContext::default();
 
         let results = match_achievements_batch(
             &progress_map,
             &defs_by_id,
             &tracked_defs,
             &["100", "300", "999999", "fractal", "legendary"],
+            true,
+            &defs_by_id,
+            &ctx,
         );
         assert_eq!(results.len(), 5);
 
@@ -5163,7 +6440,7 @@ mod tests {
         assert!(owned.is_empty());
 
         let achievements = client
-            .search_achievements("fake-key", empty, false)
+            .search_achievements("fake-key", empty, true, false)
             .await
             .unwrap();
         assert!(achievements.is_empty());
@@ -5308,7 +6585,7 @@ mod tests {
 
         // 3. search_achievements with mixed numeric IDs + text fetches /account/achievements once
         let achs = client
-            .search_achievements("test-key", &["100", "300", "999999", "legendary"], false)
+            .search_achievements("test-key", &["100", "300", "999999", "legendary"], true, false)
             .await
             .unwrap();
         assert_eq!(achs.len(), 4);
@@ -5432,7 +6709,7 @@ mod tests {
 
         // 2. Purely numeric search_achievements skips resolving tracked achievement 200
         let achs = client
-            .search_achievements("test-key", &["100", "300"], false)
+            .search_achievements("test-key", &["100", "300"], true, false)
             .await
             .unwrap();
         assert_eq!(achs.len(), 2);
@@ -5451,7 +6728,7 @@ mod tests {
 
         // 3. All-invalid numeric achievement chunk hits the 404 branch and returns empty matches gracefully
         let invalid = client
-            .search_achievements("test-key", &["999998", "999999"], false)
+            .search_achievements("test-key", &["999998", "999999"], true, false)
             .await
             .unwrap();
         assert_eq!(invalid.len(), 2);
@@ -5813,13 +7090,13 @@ mod tests {
         assert_eq!(count_req("/account/skins"), 2);
 
         // 8. Achievements: cache hit + force_refresh
-        let a1 = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
+        let a1 = client.search_achievements("api-key-a", &["100"], true, false).await.unwrap();
         assert_eq!(a1[0].matches[0]["current"], 6);
         version.store(7, Ordering::SeqCst);
-        let a2 = client.search_achievements("api-key-a", &["100"], false).await.unwrap();
+        let a2 = client.search_achievements("api-key-a", &["100"], true, false).await.unwrap();
         assert_eq!(a2[0].matches[0]["current"], 6);
         assert_eq!(count_req("/account/achievements"), 1);
-        let a3 = client.search_achievements("api-key-a", &["100"], true).await.unwrap();
+        let a3 = client.search_achievements("api-key-a", &["100"], true, true).await.unwrap();
         assert_eq!(a3[0].matches[0]["current"], 7);
         assert_eq!(count_req("/account/achievements"), 2);
     }
@@ -7847,5 +9124,758 @@ mod tests {
         assert!(!legendary_armory_category_matches("Weapon", Some("Sword"), None, &normalize_category_token("!!!")));
         assert!(!legendary_armory_category_matches("Armor", Some("HelmAquatic"), Some("Light"), &normalize_category_token("Helm")));
         assert!(legendary_armory_category_matches("Armor", Some("HelmAquatic"), Some("Light"), &normalize_category_token("Aquabreather")));
+    }
+
+    #[tokio::test]
+    async fn test_list_achievement_categories_filtering_ordering_and_cache() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": "GRP-FEST",
+                        "name": "Festivals",
+                        "description": "Seasonal festivals across Tyria.",
+                        "order": 2,
+                        "categories": [98, 200]
+                    },
+                    {
+                        "id": "GRP-GEN",
+                        "name": "General",
+                        "description": "General achievements.",
+                        "order": 1,
+                        "categories": [1]
+                    }
+                ])),
+                "/achievements/categories" => Ok(serde_json::json!([1, 98, 200, 999])),
+                "/achievements/categories?ids=1,98,200,999" => Ok(serde_json::json!([
+                    {
+                        "id": 1,
+                        "name": "Slayer",
+                        "description": "Defeat enemies.",
+                        "order": 1,
+                        "achievements": [10, 11]
+                    },
+                    {
+                        "id": 98,
+                        "name": "Wintersday Traditions",
+                        "description": "Celebrate Wintersday in Divinity's Reach.",
+                        "order": 2,
+                        "achievements": [2784, 2785, 2786]
+                    },
+                    {
+                        "id": 200,
+                        "name": "Winter's Presence",
+                        "description": "Craft the shoulder skin.",
+                        "order": 1,
+                        "achievements": [2787]
+                    },
+                    {
+                        "id": 999,
+                        "name": "Wintersday Bonus",
+                        "description": "Ungrouped bonus category.",
+                        "order": 5,
+                        "achievements": [3000]
+                    }
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Unfiltered listing returns groups sorted by order and categories sorted by order
+        let all = client.list_achievement_categories(None, None).await.unwrap();
+        assert_eq!(all["group_count"], 2);
+        assert_eq!(all["category_count"], 3);
+        assert_eq!(all["groups"][0]["name"], "General");
+        assert_eq!(all["groups"][1]["name"], "Festivals");
+        assert_eq!(all["groups"][1]["categories"][0]["name"], "Winter's Presence");
+        assert_eq!(all["groups"][1]["categories"][1]["name"], "Wintersday Traditions");
+        assert_eq!(all["groups"][1]["categories"][1]["achievement_count"], 3);
+
+        // 2. Query filter matches across groups + surfaces ungrouped matching categories (uses cache!)
+        let filtered = client
+            .list_achievement_categories(None, Some("wintersday"))
+            .await
+            .unwrap();
+        assert_eq!(filtered["group_count"], 2);
+        assert_eq!(filtered["category_count"], 2);
+        assert_eq!(filtered["groups"][0]["name"], "Festivals");
+        assert_eq!(filtered["groups"][0]["categories"][0]["id"], 98);
+        assert_eq!(filtered["groups"][1]["name"], "Ungrouped");
+        assert_eq!(filtered["groups"][1]["categories"][0]["id"], 999);
+
+        // 3. Group filter narrows to Festivals only
+        let fest = client
+            .list_achievement_categories(Some("festivals"), None)
+            .await
+            .unwrap();
+        assert_eq!(fest["group_count"], 1);
+        assert_eq!(fest["category_count"], 2);
+
+        // Static catalog should have been fetched only once across all 3 calls
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/achievements/groups?ids=all")
+                .count(),
+            1
+        );
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/achievements/categories")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_achievement_category_resolves_bits_rewards_prereqs_ap_and_filters() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-wintersday",
+                    "name": "wintersday-key",
+                    "permissions": ["account", "progression"]
+                })),
+                "/achievements/categories" => Ok(serde_json::json!([98, 99])),
+                "/achievements/categories?ids=98,99" => Ok(serde_json::json!([
+                    {
+                        "id": 98,
+                        "name": "Wintersday Traditions",
+                        "description": "Wintersday festivities.",
+                        "order": 1,
+                        "achievements": [1001, 1002, 1003, 1004]
+                    },
+                    {
+                        "id": 99,
+                        "name": "Wintersday Daily",
+                        "description": "Daily Wintersday.",
+                        "order": 2,
+                        "achievements": []
+                    }
+                ])),
+                "/achievements/categories/98" => Ok(serde_json::json!({
+                    "id": 98,
+                    "name": "Wintersday Traditions",
+                    "description": "Wintersday festivities.",
+                    "order": 1,
+                    "achievements": [1001, 1002, 1003, 1004],
+                    "tomorrow": [2001]
+                })),
+                "/account/achievements" => Ok(serde_json::json!([
+                    // 1001: incomplete ItemSet collection with 1 of 3 bits done
+                    {"id": 1001, "current": 1, "max": 3, "done": false, "bits": [0]},
+                    // 1002: completed non-repeatable collection (GW2 omits bits when done!)
+                    {"id": 1002, "current": 2, "max": 2, "done": true},
+                    // 1003: repeatable with point_cap 50, repeated 2 times (20 AP earned, 30 AP remaining)
+                    {"id": 1003, "current": 0, "max": 1, "done": true, "repeated": 2},
+                    // 1004: NOT in /account/achievements at all (0 progress!)
+                    // 900: prerequisite achievement that IS done
+                    {"id": 900, "current": 1, "max": 1, "done": true}
+                ])),
+                "/achievements?ids=1001,1002,1003,1004" => Ok(serde_json::json!([
+                    {
+                        "id": 1001,
+                        "name": "Winter's Presence",
+                        "description": "Collect festive items.",
+                        "requirement": "Unlock all 3 items.",
+                        "type": "ItemSet",
+                        "flags": ["RequiresUnlock"],
+                        "tiers": [{"count": 3, "points": 10}],
+                        "prerequisites": [900],
+                        "rewards": [
+                            {"type": "Item", "id": 77650, "count": 1},
+                            {"type": "Title", "id": 42},
+                            {"type": "Coins", "count": 25000}
+                        ],
+                        "bits": [
+                            {"type": "Item", "id": 77651},
+                            {"type": "Skin", "id": 6245},
+                            {"type": "Minipet", "id": 310}
+                        ]
+                    },
+                    {
+                        "id": 1002,
+                        "name": "Warming Grawnk's Heart",
+                        "description": "Feed Grawnk.",
+                        "requirement": "Feed Grawnk twice.",
+                        "type": "ItemSet",
+                        "flags": [],
+                        "tiers": [{"count": 2, "points": 5}],
+                        "bits": [
+                            {"type": "Text", "text": "Day 1"},
+                            {"type": "Text", "text": "Day 2"}
+                        ]
+                    },
+                    {
+                        "id": 1003,
+                        "name": "Wintersday Traditions Annual",
+                        "description": "Complete annual meta.",
+                        "requirement": "Complete 3 activities.",
+                        "type": "Default",
+                        "flags": ["Repeatable"],
+                        "tiers": [{"count": 1, "points": 10}],
+                        "point_cap": 50,
+                        "bits": []
+                    },
+                    {
+                        "id": 1004,
+                        "name": "Unstarted Bell Maestro",
+                        "description": "Play notes in Bell Choir.",
+                        "requirement": "Hit 100 notes.",
+                        "type": "Default",
+                        "flags": [],
+                        "tiers": [{"count": 50, "points": 2}, {"count": 100, "points": 3}],
+                        "bits": [{"type": "Text", "text": "Play a song"}]
+                    }
+                ])),
+                "/achievements?ids=900" => Ok(serde_json::json!([
+                    {
+                        "id": 900,
+                        "name": "Grawnk Munch",
+                        "description": "Prereq.",
+                        "requirement": "Start chain."
+                    }
+                ])),
+                p if p.starts_with("/items?ids=") => Ok(serde_json::json!([
+                    {"id": 77650, "name": "Winter's Presence", "type": "Armor", "rarity": "Exotic", "level": 80},
+                    {"id": 77651, "name": "Magnanimous Choir Bell", "type": "Gizmo", "rarity": "Exotic", "level": 0}
+                ])),
+                "/skins?ids=6245" => Ok(serde_json::json!([
+                    {"id": 6245, "name": "Rime-Rimmed Mariner's Rebreather"}
+                ])),
+                "/minis?ids=310" => Ok(serde_json::json!([
+                    {"id": 310, "name": "Mini Snowman"}
+                ])),
+                "/titles?ids=42" => Ok(serde_json::json!([
+                    {"id": 42, "name": "The Jovial"}
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Ambiguous category name returns helpful error listing candidate IDs
+        let ambig = client
+            .get_achievement_category(Some("tok"), "Wintersday", false, true, false)
+            .await
+            .unwrap_err();
+        let ambig_msg = ambig.to_string();
+        assert!(ambig_msg.contains("98"));
+        assert!(ambig_msg.contains("99"));
+
+        // 2. Exact name match with account progress includes unstarted 1004, resolves bits/rewards/prereqs, and computes AP summary
+        let full = client
+            .get_achievement_category(Some("tok"), "Wintersday Traditions", false, true, false)
+            .await
+            .unwrap();
+        assert_eq!(full["category_id"], 98);
+        assert_eq!(full["total_achievements"], 4);
+        assert_eq!(full["returned_achievements"], 4);
+        assert_eq!(full["account_progress_included"], true);
+        assert_eq!(full["tomorrow_achievement_ids"], serde_json::json!([2001]));
+
+        // Summary: 1002 completed (5 AP), 1001 in-progress (0/10 AP), 1003 repeatable in-progress (20/50 AP), 1004 not started (0/5 AP)
+        assert_eq!(full["summary"]["completed_count"], 1);
+        assert_eq!(full["summary"]["in_progress_count"], 2);
+        assert_eq!(full["summary"]["not_started_count"], 1);
+        assert_eq!(full["summary"]["earned_ap"], 25);
+        assert_eq!(full["summary"]["remaining_ap"], 45);
+        assert_eq!(full["summary"]["has_uncapped_repeatable_ap"], false);
+
+        // 1001: resolved bits (Item, Skin, Minipet), prereq (900 done=true), rewards (Item, Title, Coins)
+        let a1001 = &full["achievements"][0];
+        assert_eq!(a1001["id"], 1001);
+        assert_eq!(a1001["completed_bits_count"], 1);
+        assert_eq!(a1001["total_bits_count"], 3);
+        assert_eq!(a1001["bits"][0]["name"], "Magnanimous Choir Bell");
+        assert_eq!(a1001["bits"][0]["done"], true);
+        assert_eq!(a1001["bits"][1]["name"], "Rime-Rimmed Mariner's Rebreather");
+        assert_eq!(a1001["bits"][1]["done"], false);
+        assert_eq!(a1001["bits"][2]["name"], "Mini Snowman");
+        assert_eq!(a1001["bits"][2]["done"], false);
+        assert_eq!(a1001["prerequisites"][0]["id"], 900);
+        assert_eq!(a1001["prerequisites"][0]["name"], "Grawnk Munch");
+        assert_eq!(a1001["prerequisites"][0]["done"], true);
+        assert_eq!(a1001["rewards"][0]["name"], "Winter's Presence");
+        assert_eq!(a1001["rewards"][1]["name"], "The Jovial");
+        assert_eq!(a1001["rewards"][2]["formatted"], "2g 50s 00c");
+
+        // 1002: completed non-repeatable has completed_bits_count == 2 and omits redundant bits list
+        let a1002 = &full["achievements"][1];
+        assert_eq!(a1002["done"], true);
+        assert_eq!(a1002["completed_bits_count"], 2);
+        assert_eq!(a1002["total_bits_count"], 2);
+        assert!(a1002.get("bits").is_none());
+
+        // 1003: repeatable shows repeated=2, point_cap=50, earned_points=20, remaining_points=30
+        let a1003 = &full["achievements"][2];
+        assert_eq!(a1003["repeatable"], true);
+        assert_eq!(a1003["repeated"], 2);
+        assert_eq!(a1003["point_cap"], 50);
+        assert_eq!(a1003["earned_points"], 20);
+        assert_eq!(a1003["remaining_points"], 30);
+
+        // 1004: unstarted 0-progress achievement IS surfaced with full bits and 5 remaining AP
+        let a1004 = &full["achievements"][3];
+        assert_eq!(a1004["id"], 1004);
+        assert_eq!(a1004["done"], false);
+        assert_eq!(a1004["earned_points"], 0);
+        assert_eq!(a1004["remaining_points"], 5);
+        assert_eq!(a1004["bits"][0]["text"], "Play a song");
+        assert_eq!(a1004["bits"][0]["done"], false);
+
+        // 3. only_incomplete=true drops completed non-repeatable 1002, keeps 1001, 1003 (30 AP left), and 1004
+        let inc = client
+            .get_achievement_category(Some("tok"), "98", true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(inc["total_achievements"], 4);
+        assert_eq!(inc["returned_achievements"], 3);
+        let inc_ids: Vec<u64> = inc["achievements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(inc_ids, vec![1001, 1003, 1004]);
+        // include_bits=false omits bits arrays
+        assert!(inc["achievements"][0].get("bits").is_none());
+
+        // 4. Unauthenticated mode still works and returns public achievements + bits without done flags
+        // and reports only_incomplete=false with an explanatory note when requested without an API key
+        let pub_res = client
+            .get_achievement_category(None, "98", true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(pub_res["account_progress_included"], false);
+        assert_eq!(pub_res["only_incomplete"], false);
+        assert!(pub_res["only_incomplete_note"].as_str().unwrap().contains("progression"));
+        assert!(pub_res.get("summary").is_none());
+        assert_eq!(pub_res["achievements"][0]["bits"][0]["name"], "Magnanimous Choir Bell");
+        assert!(pub_res["achievements"][0]["bits"][0].get("done").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_achievement_category_duplicate_exact_names_bit_cap_and_404_negative_cache() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": "GRP-HIST",
+                        "name": "Historical",
+                        "order": 1,
+                        "categories": [25]
+                    },
+                    {
+                        "id": "GRP-FEST",
+                        "name": "Festivals",
+                        "order": 2,
+                        "categories": [231]
+                    }
+                ])),
+                "/achievements/categories" => Ok(serde_json::json!([25, 231, 76])),
+                "/achievements/categories?ids=25,231,76" => Ok(serde_json::json!([
+                    {"id": 25, "name": "Dragon Bash", "order": 1, "achievements": [1]},
+                    {"id": 231, "name": "Dragon Bash", "order": 2, "achievements": [2]},
+                    {"id": 76, "name": "Giant Collections", "order": 3, "achievements": [7001]}
+                ])),
+                "/achievements/categories/76" => Ok(serde_json::json!({
+                    "id": 76,
+                    "name": "Giant Collections",
+                    "order": 3,
+                    "achievements": [7001]
+                })),
+                "/achievements?ids=7001" => {
+                    // Build an achievement with 501 Item bits (> MAX_CATEGORY_EXPANDED_BITS)
+                    let bits: Vec<serde_json::Value> = (1..=501)
+                        .map(|i| serde_json::json!({"type": "Item", "id": 80000 + i}))
+                        .collect();
+                    Ok(serde_json::json!([{
+                        "id": 7001,
+                        "name": "Huge Collection",
+                        "type": "ItemSet",
+                        "bits": bits
+                    }]))
+                }
+                "/achievements/categories/999999" => Err(CoreError::ApiError {
+                    status: 404,
+                    message: "no such id".into(),
+                }),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Duplicate exact category names ("Dragon Bash") MUST return ambiguity error with both IDs & group names
+        let dup_err = client
+            .get_achievement_category(None, "Dragon Bash", false, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("25") && dup_err.contains("Historical"));
+        assert!(dup_err.contains("231") && dup_err.contains("Festivals"));
+
+        // 2. Giant category (> MAX_CATEGORY_EXPANDED_BITS) omits bit expansion without fetching /items?ids=...
+        let giant = client
+            .get_achievement_category(None, "76", false, true, false)
+            .await
+            .unwrap();
+        assert!(giant["bits_omitted_reason"].as_str().unwrap().contains("501"));
+        assert!(giant["achievements"][0].get("bits").is_none());
+        assert_eq!(giant["achievements"][0]["total_bits_count"], 501);
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/items?ids=")),
+            "Should not fetch item bits when MAX_CATEGORY_EXPANDED_BITS is exceeded"
+        );
+
+        // 3. Repeated 404 numeric category ID hits upstream only once thanks to 60s negative cache
+        let err1 = client
+            .get_achievement_category(None, "999999", false, true, false)
+            .await
+            .unwrap_err();
+        let err2 = client
+            .get_achievement_category(None, "999999", false, true, false)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("999999"));
+        assert!(err2.to_string().contains("999999"));
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/achievements/categories/999999")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_achievements_query_cap_and_blank_query_handling() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-cap",
+                    "name": "cap-key",
+                    "permissions": ["progression"]
+                })),
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 100, "current": 1, "max": 1, "done": true}
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // > MAX_ACHIEVEMENT_QUERIES rejected immediately
+        let too_many: Vec<String> = (1..=51).map(|i| i.to_string()).collect();
+        let cap_err = client
+            .search_achievements("tok-cap", &too_many, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(cap_err.contains("Too many achievement queries"));
+
+        // Blank/whitespace queries return 0 matches and do NOT trigger /achievements?ids=...
+        let blank_res = client
+            .search_achievements("tok-cap", &["", "   "], true, false)
+            .await
+            .unwrap();
+        assert_eq!(blank_res.len(), 2);
+        assert_eq!(blank_res[0].match_count, 0);
+        assert_eq!(blank_res[1].match_count, 0);
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/achievements?ids="))
+        );
+    }
+
+    #[test]
+    fn test_compute_achievement_points_repeatable_edge_cases() {
+        let rep = AchievementDef {
+            id: 500,
+            name: "Multi-tier Repeatable".into(),
+            flags: vec!["Repeatable".into()],
+            tiers: vec![
+                AchievementTier { count: 5, points: 1 },
+                AchievementTier { count: 10, points: 2 },
+            ],
+            point_cap: Some(15),
+            bits: vec![AchievementBit {
+                bit_type: "Text".into(),
+                id: None,
+                text: Some("Step".into()),
+            }],
+            ..Default::default()
+        };
+
+        // 2 completed repeats (6 AP) + current=6 (hits count=5 tier for +1 AP) = 7 AP earned, 8 left
+        let prog_in_cycle = AccountAchievement {
+            id: 500,
+            current: Some(6),
+            max: Some(10),
+            done: true,
+            bits: vec![],
+            repeated: Some(2),
+            unlocked: None,
+        };
+        assert_eq!(compute_achievement_points(&rep, Some(&prog_in_cycle)), (7, Some(8)));
+
+        // current == max alongside repeated=2 must NOT double count the completed cycle
+        let prog_at_max = AccountAchievement {
+            id: 500,
+            current: Some(10),
+            max: Some(10),
+            done: true,
+            bits: vec![],
+            repeated: Some(2),
+            unlocked: None,
+        };
+        assert_eq!(compute_achievement_points(&rep, Some(&prog_at_max)), (6, Some(9)));
+
+        // repeated=0 alongside current == max MUST still count the current cycle's tiers
+        let prog_zero_repeats = AccountAchievement {
+            id: 500,
+            current: Some(10),
+            max: Some(10),
+            done: false,
+            bits: vec![],
+            repeated: Some(0),
+            unlocked: None,
+        };
+        assert_eq!(compute_achievement_points(&rep, Some(&prog_zero_repeats)), (3, Some(12)));
+
+        // Capped at point_cap=15 when repeated=10, EVEN when done flipped back to false mid-cycle!
+        let prog_capped_mid_cycle = AccountAchievement {
+            id: 500,
+            current: Some(2),
+            max: Some(10),
+            done: false,
+            bits: vec![],
+            repeated: Some(10),
+            unlocked: None,
+        };
+        assert_eq!(
+            compute_achievement_points(&rep, Some(&prog_capped_mid_cycle)),
+            (15, Some(0))
+        );
+        assert!(is_achievement_fully_complete(&rep, Some(&prog_capped_mid_cycle)));
+        assert!(!should_include_bits(&rep, Some(&prog_capped_mid_cycle), true));
+        assert!(!is_achievement_fully_complete(&rep, Some(&prog_in_cycle)));
+        assert!(should_include_bits(&rep, Some(&prog_in_cycle), true));
+
+        // Uncapped repeatable (point_cap = -1) returns remaining = None and is never fully complete
+        let uncapped = AchievementDef {
+            point_cap: Some(-1),
+            ..rep
+        };
+        assert_eq!(compute_achievement_points(&uncapped, Some(&prog_in_cycle)), (7, None));
+        assert!(!is_achievement_fully_complete(&uncapped, Some(&prog_in_cycle)));
+
+        // "Pick 5 of 10" meta-achievement clamps implicit completed_bits_count to max=5
+        let meta = AchievementDef {
+            id: 600,
+            name: "Pick 5 of 10 Meta".into(),
+            bits: (0..10)
+                .map(|i| AchievementBit {
+                    bit_type: "Text".into(),
+                    id: None,
+                    text: Some(format!("Opt {i}")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let meta_done = AccountAchievement {
+            id: 600,
+            current: Some(5),
+            max: Some(5),
+            done: true,
+            bits: vec![],
+            repeated: None,
+            unlocked: None,
+        };
+        let formatted = format_achievement_status(
+            &meta,
+            Some(&meta_done),
+            true,
+            true,
+            None,
+            &HashMap::new(),
+            &AchievementResolutionContext::default(),
+        );
+        assert_eq!(formatted["completed_bits_count"], 5);
+        assert_eq!(formatted["total_bits_count"], 10);
+        assert!(formatted.get("bits").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_check_unlocks_skins_by_ids_and_cached_item_names() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        // Pre-populate item_cache with realistic GW2 schemas:
+        // 1) Armor item with top-level `default_skin`
+        // 2) Transmutation Consumable item with `details.skins` array
+        cache
+            .put_items(&[
+                ItemInfo {
+                    id: 77650,
+                    name: "Rime-Rimmed Mariner's Rebreather".into(),
+                    description: None,
+                    item_type: "Armor".into(),
+                    rarity: "Exotic".into(),
+                    level: 80,
+                    vendor_value: 0,
+                    chat_link: None,
+                    flags: vec![],
+                    default_skin: Some(6245),
+                    details: Some(serde_json::json!({"type": "HelmAquatic"})),
+                },
+                ItemInfo {
+                    id: 77660,
+                    name: "Winter's Presence Skin".into(),
+                    description: None,
+                    item_type: "Consumable".into(),
+                    rarity: "Exotic".into(),
+                    level: 0,
+                    vendor_value: 0,
+                    chat_link: None,
+                    flags: vec![],
+                    default_skin: None,
+                    details: Some(serde_json::json!({
+                        "type": "Transmutation",
+                        "skins": [6577, 6583]
+                    })),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let client = Gw2Client::with_mock_responder(cache, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-skins",
+                "name": "skins-key",
+                "permissions": ["unlocks"]
+            })),
+            "/account/skins" => Ok(serde_json::json!([6245, 6577, 7000])),
+            "/skins?ids=6245,6246" => Ok(serde_json::json!([
+                {"id": 6245, "name": "Rime-Rimmed Mariner's Rebreather"},
+                {"id": 6246, "name": "Winter's Presence"}
+            ])),
+            "/skins?ids=6245" => Ok(serde_json::json!([
+                {"id": 6245, "name": "Rime-Rimmed Mariner's Rebreather"}
+            ])),
+            "/skins?ids=6577,6583" => Ok(serde_json::json!([
+                {"id": 6577, "name": "Winter's Presence (Light)"},
+                {"id": 6583, "name": "Winter's Presence (Medium)"}
+            ])),
+            p if p.starts_with("/skins?ids=") => Ok(serde_json::json!([])),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        // 1. Comma-separated numeric skin IDs
+        let by_ids = client
+            .check_unlocks("tok-skins", "skins", Some("6245, 6246"), false)
+            .await
+            .unwrap();
+        assert_eq!(by_ids["total_unlocked"], 3);
+        assert_eq!(by_ids["matches"][0]["id"], 6245);
+        assert_eq!(by_ids["matches"][0]["name"], "Rime-Rimmed Mariner's Rebreather");
+        assert_eq!(by_ids["matches"][0]["unlocked"], true);
+        assert_eq!(by_ids["matches"][1]["id"], 6246);
+        assert_eq!(by_ids["matches"][1]["name"], "Winter's Presence");
+        assert_eq!(by_ids["matches"][1]["unlocked"], false);
+
+        // 2. Comma/space-only query returns empty matches + hint without falling through to item search
+        let commas_only = client
+            .check_unlocks("tok-skins", "skins", Some(", ,"), false)
+            .await
+            .unwrap();
+        assert!(commas_only["matches"].as_array().unwrap().is_empty());
+        assert!(commas_only.get("hint").is_some());
+
+        // 3. >200 unique numeric skin IDs signals truncation cleanly
+        let many_ids: String = (1..=205).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let trunc = client
+            .check_unlocks("tok-skins", "skins", Some(&many_ids), false)
+            .await
+            .unwrap();
+        assert_eq!(trunc["matches"].as_array().unwrap().len(), 200);
+        assert_eq!(trunc["truncated"], true);
+        assert_eq!(trunc["total_requested_ids"], 205);
+
+        // 4. Name substring via item_cache top-level `default_skin`
+        let by_default_skin = client
+            .check_unlocks("tok-skins", "skins", Some("rime-rimmed"), false)
+            .await
+            .unwrap();
+        assert_eq!(by_default_skin["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(by_default_skin["matches"][0]["id"], 6245);
+        assert_eq!(by_default_skin["matches"][0]["unlocked"], true);
+
+        // 5. Name substring via item_cache Transmutation `details.skins`
+        let by_transmute = client
+            .check_unlocks("tok-skins", "skins", Some("winter's presence"), false)
+            .await
+            .unwrap();
+        assert_eq!(by_transmute["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(by_transmute["matches"][0]["id"], 6577);
+        assert_eq!(by_transmute["matches"][0]["unlocked"], true);
+        assert_eq!(by_transmute["matches"][1]["id"], 6583);
+        assert_eq!(by_transmute["matches"][1]["unlocked"], false);
+
+        // 6. Name substring miss returns helpful hint
+        let miss = client
+            .check_unlocks("tok-skins", "skins", Some("nonexistent-skin"), false)
+            .await
+            .unwrap();
+        assert!(miss["matches"].as_array().unwrap().is_empty());
+        assert!(miss["hint"].as_str().unwrap().contains("numeric skin IDs"));
     }
 }
