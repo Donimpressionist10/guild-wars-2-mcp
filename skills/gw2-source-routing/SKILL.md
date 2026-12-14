@@ -29,15 +29,15 @@ Choose the right data source on the **first turn** for every Guild Wars 2 reques
 | Gold, karma, laurels, spirit shards, Astral Acclaim, map currencies | `get_wallet` | Pass `filters: [...]` to batch multiple currencies in one call. |
 | Owned items in bank, material storage, shared slots, character bags | `search_owned_items` | Batch via `queries: [...]`. Narrow with `locations` (`"bank"`, `"materials"`, `"shared"`, `"characters"`, `"character:<name>"`). Excludes Legendary Armory. |
 | Character roster & crafting disciplines | `list_characters` | Call first when the exact `character_name` is unknown. |
-| Equipped gear, upgrades, stats, equipment tabs & build templates | `get_character_details` | Includes `equipment_tabs` and `build_tabs` by default (`include_tabs: true`; requires `builds` scope for build tabs). |
-| Character bag contents & inventory triage | `get_character_inventory` | Includes bag slot usage, depositability, vendor values, and live TP prices (`include_tp_prices: true`). |
+| Equipped gear, upgrades, stats, equipment tabs & build templates | `get_character_details` | Includes `equipment_tabs` and `build_tabs` by default (`include_tabs: true`; requires `builds` or `inventories` for equipment tabs and `builds` for build tabs). |
+| Character bag contents & inventory triage | `get_character_inventory` | Includes bag slot usage, depositability, vendor values, and live TP prices by default (`include_tp_prices: true`). |
 | Legendary Armory unlocks & copy counts | `get_legendary_armory` | Filter by `category` (e.g. `"Weapon"`, `"Armor"`, `"Relic"`) or `query`. Required because armory items do not appear in `search_owned_items`. |
 | Wizard's Vault objectives & reward shop stock | `get_wizards_vault` | Set `include_listings: true` (plus optional `listing_type` / `only_available`) for Astral Acclaim shop planning. |
 | Today's Daily & Recommended Fractals | `get_daily_fractals` | Works without an API key; auto-annotates account completion when `progression` scope is present. |
 | Daily & weekly reset lockouts | `get_daily_weekly_progress` | Covers `worldbosses`, `mapchests`, `dailycrafting`, `dungeons`, `raids` (filter via `categories`). |
 | Mastery tracks, tiers & Mastery Point balances | `get_masteries` | Filter by `region` or `query`. |
 | Active TP buy orders, sell listings & delivery box | `get_trading_post_activity` | Requires `tradingpost` scope. |
-| Account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins) | `check_unlocks` | Pass `category` and optional `query`. |
+| Account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins) | `check_unlocks` | Pass `category` and optional `query` (`query` filters dyes/minis/gliders/titles/outfits; `mounts` returns all unlocked mounts and `skins` returns unlock count only). |
 | Achievement completion & progress | `search_achievements` | Batch via `queries: [...]` (names or numeric IDs). |
 | Exact item metadata (rarity, type, stats, flags, chat link) | `lookup_item` | Numeric ID queries `/v2/items` live; name queries use local `item_cache`. |
 | Live Trading Post buy/sell prices | `get_tp_prices` | Batch via `item_ids: [...]` (preferred) or `item_names: [...]` (uses local `item_cache`). |
@@ -83,7 +83,7 @@ For requests that blend **game context** with **account or market state**, dispa
    - Pass `force_refresh: true` **only** when the user explicitly reports a recent in-game change (bought/sold, crafted, looted, swapped gear) or asks for a live refresh.
 4. **Recover cleanly from local `item_cache` misses**:
    - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, and `get_crafting_recipes` resolve against the local SQLite `item_cache`.
-   - If a name lookup returns empty, find the numeric GW2 item ID via `search_web` on `wiki.guildwars2.com` and re-call the MCP tool with the numeric ID (which fetches `/v2/items` live). Optionally note that `--sync-items=tradable` or `--sync-items` populates the local catalog.
+   - If a name lookup returns empty or a not-found error, find the numeric GW2 item ID via `search_web` on `wiki.guildwars2.com` and re-call the MCP tool with the numeric ID (which fetches `/v2/items` live). Optionally note that `--sync-items=tradable` or `--sync-items` populates the local catalog.
 5. **Surface missing API key scopes transparently**:
    - If an MCP tool fails due to a missing permission (e.g., `builds`, `progression`, `tradingpost`, `unlocks`), report the exact missing scope to the user and do not guess the unavailable account data.
 
