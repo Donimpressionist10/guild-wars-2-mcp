@@ -21,9 +21,12 @@ const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
 const WIZARDS_VAULT_SEASON_TTL_SECS: i64 = 6 * 3600;
 const ACHIEVEMENT_CATALOG_TTL_SECS: i64 = 6 * 3600;
 const ACHIEVEMENT_DEF_CACHE_NS: &str = "ach_def_v2";
+const NEGATIVE_CACHE_TTL_SECS: i64 = 60;
 const DAILY_ROTATION_TTL_SECS: i64 = 300;
 const DAILY_FRACTALS_CATEGORY_ID: u64 = 88;
 const MAX_DAILY_WEEKLY_CATEGORIES_INPUT: usize = 32;
+const MAX_ACHIEVEMENT_QUERIES: usize = 50;
+const MAX_CATEGORY_EXPANDED_BITS: usize = 500;
 const SYNC_BATCH_SIZE: usize = 200;
 const SYNC_BATCH_DELAY: Duration = Duration::from_millis(250);
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -181,6 +184,8 @@ pub struct ItemInfo {
     pub chat_link: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_skin: Option<u64>,
     #[serde(default)]
     pub details: Option<serde_json::Value>,
 }
@@ -968,12 +973,19 @@ impl Gw2Client {
 
     async fn get_all_achievement_categories(&self) -> Result<Vec<AchievementCategory>> {
         let ttl = ACHIEVEMENT_CATALOG_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
-        if let Ok(Some(cached)) = self
+        match self
             .cache
             .get_json::<Vec<AchievementCategory>>("static", "achievement_categories_all")
             .await
         {
-            return Ok(cached);
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to read achievement categories catalog from SQLite cache; fetching live"
+                );
+            }
         }
 
         let ids: Vec<u64> = self.get_json("/achievements/categories", None).await?;
@@ -2838,9 +2850,9 @@ impl Gw2Client {
                 let Some(raw_q) = query.map(str::trim).filter(|q| !q.is_empty()) else {
                     return Ok(serde_json::json!({
                         "category": "skins",
-                        "total_unlocked": unlocked_ids.len(),
-                        "note": "Pass comma-separated numeric skin IDs (e.g. \"6245,6246\") or a name substring (resolved via local item_cache default_skin) in `query` to check specific skin unlocks.",
-                        "sample_count": unlocked_ids.len(),
+                        "total_unlocked": unlocked_set.len(),
+                        "note": "Pass comma-separated numeric skin IDs (e.g. \"6245,6246\") or a name substring (resolved via local item_cache `default_skin` and transmutation `details.skins`) in `query` to check specific skin unlocks.",
+                        "sample_count": unlocked_set.len(),
                     }));
                 };
 
@@ -2850,20 +2862,28 @@ impl Gw2Client {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
+                if tokens.is_empty() {
+                    return Ok(serde_json::json!({
+                        "category": "skins",
+                        "total_unlocked": unlocked_set.len(),
+                        "matches": [],
+                        "hint": "Provide one or more numeric skin IDs (comma-separated) or a non-empty skin/item name substring.",
+                    }));
+                }
+
                 let parsed_ids: Option<Vec<u64>> = tokens
                     .iter()
                     .map(|t| t.parse::<u64>().ok())
                     .collect();
 
-                if let Some(ids) = parsed_ids
-                    && !ids.is_empty()
-                {
+                if let Some(ids) = parsed_ids {
                     let mut seen = HashSet::new();
-                    let unique_ids: Vec<u64> = ids
-                        .into_iter()
-                        .filter(|id| seen.insert(*id))
-                        .take(200)
-                        .collect();
+                    let all_unique_ids: Vec<u64> =
+                        ids.into_iter().filter(|id| seen.insert(*id)).collect();
+                    let total_requested = all_unique_ids.len();
+                    let truncated = total_requested > 200;
+                    let unique_ids: Vec<u64> = all_unique_ids.into_iter().take(200).collect();
+
                     let skin_names = self
                         .get_named_defs_by_ids("skin_def", "/skins", &unique_ids)
                         .await
@@ -2884,27 +2904,53 @@ impl Gw2Client {
                             entry
                         })
                         .collect();
-                    return Ok(serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "category": "skins",
                         "total_unlocked": unlocked_set.len(),
                         "matches": matches,
-                    }));
+                    });
+                    if truncated {
+                        payload["truncated"] = serde_json::Value::Bool(true);
+                        payload["total_requested_ids"] = serde_json::json!(total_requested);
+                    }
+                    return Ok(payload);
                 }
 
-                // Mode 2: name substring via local SQLite item_cache `details.default_skin`
+                // Mode 2: name substring via local SQLite item_cache (top-level `default_skin`
+                // on Armor/Weapon/Back items and `details.skins` on Transmutation consumables),
+                // preserving search_items_by_name relevance order before truncating.
                 let cached_items = self.cache.search_items_by_name(raw_q, 100).await?;
-                let mut skin_id_to_item_name: BTreeMap<u64, String> = BTreeMap::new();
+                let mut skin_ids: Vec<u64> = Vec::new();
+                let mut skin_id_to_item_name: HashMap<u64, String> = HashMap::new();
                 for item in cached_items {
-                    if let Some(skin_id) = item
+                    if let Some(skin_id) = item.default_skin
+                        && let std::collections::hash_map::Entry::Vacant(e) =
+                            skin_id_to_item_name.entry(skin_id)
+                    {
+                        e.insert(item.name.clone());
+                        skin_ids.push(skin_id);
+                    }
+                    if let Some(skins_arr) = item
                         .details
                         .as_ref()
-                        .and_then(|d| d.get("default_skin"))
-                        .and_then(|v| v.as_u64())
+                        .and_then(|d| d.get("skins"))
+                        .and_then(|v| v.as_array())
                     {
-                        skin_id_to_item_name.entry(skin_id).or_insert(item.name);
+                        for skin_id in skins_arr.iter().filter_map(|v| v.as_u64()) {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                skin_id_to_item_name.entry(skin_id)
+                            {
+                                e.insert(item.name.clone());
+                                skin_ids.push(skin_id);
+                            }
+                        }
+                    }
+                    if skin_ids.len() >= 50 {
+                        break;
                     }
                 }
-                let skin_ids: Vec<u64> = skin_id_to_item_name.keys().copied().take(50).collect();
+                skin_ids.truncate(50);
+
                 let skin_names = if skin_ids.is_empty() {
                     HashMap::new()
                 } else {
@@ -2916,7 +2962,7 @@ impl Gw2Client {
                         })
                 };
 
-                let mut matches: Vec<serde_json::Value> = skin_ids
+                let matches: Vec<serde_json::Value> = skin_ids
                     .iter()
                     .map(|id| {
                         let name = skin_names
@@ -2931,12 +2977,6 @@ impl Gw2Client {
                         })
                     })
                     .collect();
-                matches.sort_by(|a, b| {
-                    a["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["name"].as_str().unwrap_or(""))
-                });
 
                 let mut payload = serde_json::json!({
                     "category": "skins",
@@ -2945,7 +2985,7 @@ impl Gw2Client {
                 });
                 if skin_ids.is_empty() {
                     payload["hint"] = serde_json::json!(
-                        "No skins matched via local SQLite item_cache. Pass comma-separated numeric skin IDs (e.g. from lookup_item or get_achievement_category) to check live, or run `guild-wars-2-mcp --sync-items` to populate the local catalog."
+                        "No skins matched via local SQLite item_cache (`default_skin` or transmutation `details.skins`). Pass comma-separated numeric skin IDs (e.g. from lookup_item or get_achievement_category) to check live, or run `guild-wars-2-mcp --sync-items` to populate the local catalog."
                     );
                 }
                 Ok(payload)
@@ -3129,52 +3169,83 @@ impl Gw2Client {
             let all_cats = self.get_all_achievement_categories().await?;
             let needle = trimmed.to_lowercase();
 
-            if let Some(exact) = all_cats
+            let mut exact_matches: Vec<&AchievementCategory> = all_cats
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(trimmed))
-            {
-                exact.id
+                .filter(|c| c.name.to_lowercase() == needle)
+                .collect();
+            exact_matches.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+            let candidates: Vec<&AchievementCategory> = if !exact_matches.is_empty() {
+                exact_matches
             } else {
-                let mut matches: Vec<&AchievementCategory> = all_cats
+                let mut substr_matches: Vec<&AchievementCategory> = all_cats
                     .iter()
                     .filter(|c| c.name.to_lowercase().contains(&needle))
                     .collect();
-                matches.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
-                match matches.len() {
-                    0 => {
-                        return Err(CoreError::NotFound(format!(
-                            "No achievement category matching '{trimmed}'. Call list_achievement_categories to browse available categories."
-                        )));
-                    }
-                    1 => matches[0].id,
-                    _ => {
-                        let listing: Vec<String> = matches
-                            .iter()
-                            .take(15)
-                            .map(|c| format!("{} ({})", c.name, c.id))
-                            .collect();
-                        return Err(CoreError::Other(format!(
-                            "Ambiguous achievement category '{trimmed}' matched {} categories: {}. Pass the exact category name or numeric category ID.",
-                            matches.len(),
-                            listing.join(", ")
-                        )));
-                    }
+                substr_matches.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+                substr_matches
+            };
+
+            match candidates.len() {
+                0 => {
+                    return Err(CoreError::NotFound(format!(
+                        "No achievement category matching '{trimmed}'. Call list_achievement_categories to browse available categories."
+                    )));
+                }
+                1 => candidates[0].id,
+                _ => {
+                    // Best-effort group lookup so callers can distinguish Historical vs current categories
+                    let group_by_cat: HashMap<u64, String> = match self.get_all_achievement_groups().await {
+                        Ok(groups) => {
+                            let mut map = HashMap::new();
+                            for g in groups {
+                                for cid in g.categories {
+                                    map.entry(cid).or_insert_with(|| g.name.clone());
+                                }
+                            }
+                            map
+                        }
+                        Err(_) => HashMap::new(),
+                    };
+                    let listing: Vec<String> = candidates
+                        .iter()
+                        .take(15)
+                        .map(|c| match group_by_cat.get(&c.id) {
+                            Some(gname) => format!("{} (id: {}, group: {})", c.name, c.id, gname),
+                            None => format!("{} (id: {})", c.name, c.id),
+                        })
+                        .collect();
+                    return Err(CoreError::Other(format!(
+                        "Ambiguous achievement category '{trimmed}' matched {} categories: {}. Pass the numeric category ID to disambiguate.",
+                        candidates.len(),
+                        listing.join(", ")
+                    )));
                 }
             }
         };
 
         let cat_path = format!("/achievements/categories/{category_id}");
         let cat_cache_key = format!("ach_category_{category_id}");
+        let cat_404_key = format!("ach_category_404_{category_id}");
         let rotation_ttl = DAILY_ROTATION_TTL_SECS.min(secs_until_next_utc_midnight(Utc::now()));
         let trimmed_key = api_key.map(str::trim).filter(|s| !s.is_empty());
 
         let category_fut = async {
+            if let Ok(Some(true)) = self.cache.get_json::<bool>("static", &cat_404_key).await {
+                return Err(CoreError::NotFound(format!(
+                    "Achievement category ID {category_id} not found."
+                )));
+            }
             let cat: AchievementCategory = match self
                 .get_cached_static_json(&cat_cache_key, &cat_path, rotation_ttl, false)
                 .await
             {
                 Ok(c) => c,
                 Err(CoreError::ApiError { status: 404, .. }) => {
+                    let _ = self
+                        .cache
+                        .set_json("static", &cat_404_key, &true, NEGATIVE_CACHE_TTL_SECS)
+                        .await;
                     return Err(CoreError::NotFound(format!(
                         "Achievement category ID {category_id} not found."
                     )));
@@ -3301,8 +3372,27 @@ impl Gw2Client {
             })
             .collect();
 
+        // Safeguard against rate-limit amplification and huge JSON payloads on giant collection categories
+        let candidate_bits_count: usize = filtered_targets
+            .iter()
+            .filter(|&&(def, prog)| should_include_bits(def, prog, include_bits))
+            .map(|&(def, _)| def.bits.len())
+            .sum();
+        let (effective_include_bits, bits_omitted_reason) =
+            if include_bits && candidate_bits_count > MAX_CATEGORY_EXPANDED_BITS {
+                (
+                    false,
+                    Some(format!(
+                        "Category has {candidate_bits_count} expandable collection bits across {} achievements (limit: {MAX_CATEGORY_EXPANDED_BITS}). Pass only_incomplete: true (with an API key) or inspect specific achievement IDs with search_achievements.",
+                        filtered_targets.len()
+                    )),
+                )
+            } else {
+                (include_bits, None)
+            };
+
         let ctx = self
-            .resolve_achievement_context(&filtered_targets, &defs_by_id, include_bits)
+            .resolve_achievement_context(&filtered_targets, &defs_by_id, effective_include_bits)
             .await;
 
         let achievements_json: Vec<serde_json::Value> = filtered_targets
@@ -3312,7 +3402,7 @@ impl Gw2Client {
                     def,
                     prog,
                     include_account_progress,
-                    include_bits,
+                    effective_include_bits,
                     progress_map.as_ref(),
                     &defs_by_id,
                     &ctx,
@@ -3320,16 +3410,26 @@ impl Gw2Client {
             })
             .collect();
 
+        let effective_only_incomplete = only_incomplete && include_account_progress;
         let mut payload = serde_json::json!({
             "category_id": cat.id,
             "name": cat.name,
             "description": cat.description,
             "total_achievements": ordered_defs.len(),
             "returned_achievements": achievements_json.len(),
-            "only_incomplete": only_incomplete,
+            "only_incomplete": effective_only_incomplete,
             "account_progress_included": include_account_progress,
             "achievements": achievements_json,
         });
+
+        if only_incomplete && !include_account_progress {
+            payload["only_incomplete_note"] = serde_json::json!(
+                "only_incomplete requires account progress ('progression' scope); returning all category achievements."
+            );
+        }
+        if let Some(reason) = bits_omitted_reason {
+            payload["bits_omitted_reason"] = serde_json::Value::String(reason);
+        }
 
         if include_account_progress {
             payload["summary"] = serde_json::json!({
@@ -3365,6 +3465,12 @@ impl Gw2Client {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        if queries.len() > MAX_ACHIEVEMENT_QUERIES {
+            return Err(CoreError::Other(format!(
+                "Too many achievement queries ({}); maximum is {MAX_ACHIEVEMENT_QUERIES} per call.",
+                queries.len()
+            )));
+        }
 
         self.ensure_permissions(api_key, &["progression"], force_refresh)
             .await?;
@@ -3380,6 +3486,9 @@ impl Gw2Client {
 
         for q in queries {
             let trimmed = q.as_ref().trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if let Ok(id) = trimmed.parse::<u64>() {
                 if numeric_seen.insert(id) {
                     numeric_ids.push(id);
@@ -4890,11 +4999,7 @@ fn should_include_bits(
     if !include_bits || def.bits.is_empty() {
         return false;
     }
-    let is_repeatable = is_repeatable_achievement(def);
-    if let Some(p) = prog
-        && p.done
-        && !is_repeatable
-    {
+    if is_achievement_fully_complete(def, prog) {
         return false;
     }
     true
@@ -4928,7 +5033,8 @@ fn compute_achievement_points(
                     // When GW2 reports current == max (or >= highest tier) alongside repeated > 0,
                     // that completed cycle is already counted in `repeated`.
                     let max_tier_count = def.tiers.iter().map(|t| t.count).max().unwrap_or(0);
-                    let cycle_already_counted = max_tier_count > 0
+                    let cycle_already_counted = repeats > 0
+                        && max_tier_count > 0
                         && cur >= max_tier_count
                         && p.max.is_none_or(|m| m == 0 || cur >= m);
                     let in_progress_points = if cycle_already_counted {
@@ -4985,14 +5091,23 @@ fn is_achievement_fully_complete(
     let Some(p) = prog else {
         return false;
     };
-    if !p.done {
-        return false;
-    }
     if is_repeatable_achievement(def) {
-        let (_, remaining) = compute_achievement_points(def, Some(p));
-        matches!(remaining, Some(0))
+        if normalized_point_cap(def).is_some() {
+            let (_, remaining) = compute_achievement_points(def, Some(p));
+            matches!(remaining, Some(0))
+        } else {
+            let max_per_completion: u32 = def
+                .tiers
+                .iter()
+                .fold(0u32, |acc, t| acc.saturating_add(t.points));
+            if max_per_completion == 0 {
+                p.done || p.repeated.unwrap_or(0) > 0
+            } else {
+                false
+            }
+        }
     } else {
-        true
+        p.done
     }
 }
 
@@ -5005,6 +5120,9 @@ fn collect_matched_achievement_defs<'a, S: AsRef<str>>(
     let mut matched = Vec::new();
     for raw_query in queries {
         let trimmed = raw_query.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if let Ok(id) = trimmed.parse::<u64>() {
             if let Some(def) = defs_by_id.get(&id)
                 && seen.insert(def.id)
@@ -5048,7 +5166,9 @@ fn match_achievements_batch<S: AsRef<str>>(
             let query = raw_query.as_ref().to_string();
             let trimmed = query.trim();
 
-            let matches = if let Ok(id) = trimmed.parse::<u64>() {
+            let matches = if trimmed.is_empty() {
+                Vec::new()
+            } else if let Ok(id) = trimmed.parse::<u64>() {
                 defs_by_id
                     .get(&id)
                     .map(|def| {
@@ -5144,7 +5264,11 @@ fn format_achievement_status(
             p.done && !is_repeatable && p.bits.is_empty() && !def.bits.is_empty()
         });
         let completed_bits_count = if all_bits_implicitly_done {
-            def.bits.len()
+            prog.and_then(|p| p.max)
+                .and_then(|m| usize::try_from(m).ok())
+                .filter(|&m| m > 0)
+                .map(|m| def.bits.len().min(m))
+                .unwrap_or(def.bits.len())
         } else {
             prog.map(|p| p.bits.len()).unwrap_or(0)
         };
@@ -5256,9 +5380,6 @@ fn format_achievement_status(
     }
 
     if should_include_bits(def, prog, include_bits) {
-        let all_bits_implicitly_done = prog.is_some_and(|p| {
-            p.done && !is_repeatable && p.bits.is_empty() && !def.bits.is_empty()
-        });
         let completed_set: HashSet<u64> = prog
             .map(|p| p.bits.iter().copied().collect())
             .unwrap_or_default();
@@ -5295,8 +5416,7 @@ fn format_achievement_status(
                     entry["text"] = serde_json::Value::String(text.clone());
                 }
                 if include_account_progress {
-                    let bit_done =
-                        all_bits_implicitly_done || completed_set.contains(&(idx as u64));
+                    let bit_done = completed_set.contains(&(idx as u64));
                     entry["done"] = serde_json::Value::Bool(bit_done);
                 }
                 entry
@@ -5698,6 +5818,7 @@ mod tests {
             vendor_value,
             chat_link: None,
             flags: flags.iter().map(|s| s.to_string()).collect(),
+            default_skin: None,
             details: None,
         }
     }
@@ -9343,14 +9464,174 @@ mod tests {
         assert!(inc["achievements"][0].get("bits").is_none());
 
         // 4. Unauthenticated mode still works and returns public achievements + bits without done flags
+        // and reports only_incomplete=false with an explanatory note when requested without an API key
         let pub_res = client
-            .get_achievement_category(None, "98", false, true, false)
+            .get_achievement_category(None, "98", true, true, false)
             .await
             .unwrap();
         assert_eq!(pub_res["account_progress_included"], false);
+        assert_eq!(pub_res["only_incomplete"], false);
+        assert!(pub_res["only_incomplete_note"].as_str().unwrap().contains("progression"));
         assert!(pub_res.get("summary").is_none());
         assert_eq!(pub_res["achievements"][0]["bits"][0]["name"], "Magnanimous Choir Bell");
         assert!(pub_res["achievements"][0]["bits"][0].get("done").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_achievement_category_duplicate_exact_names_bit_cap_and_404_negative_cache() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": "GRP-HIST",
+                        "name": "Historical",
+                        "order": 1,
+                        "categories": [25]
+                    },
+                    {
+                        "id": "GRP-FEST",
+                        "name": "Festivals",
+                        "order": 2,
+                        "categories": [231]
+                    }
+                ])),
+                "/achievements/categories" => Ok(serde_json::json!([25, 231, 76])),
+                "/achievements/categories?ids=25,231,76" => Ok(serde_json::json!([
+                    {"id": 25, "name": "Dragon Bash", "order": 1, "achievements": [1]},
+                    {"id": 231, "name": "Dragon Bash", "order": 2, "achievements": [2]},
+                    {"id": 76, "name": "Giant Collections", "order": 3, "achievements": [7001]}
+                ])),
+                "/achievements/categories/76" => Ok(serde_json::json!({
+                    "id": 76,
+                    "name": "Giant Collections",
+                    "order": 3,
+                    "achievements": [7001]
+                })),
+                "/achievements?ids=7001" => {
+                    // Build an achievement with 501 Item bits (> MAX_CATEGORY_EXPANDED_BITS)
+                    let bits: Vec<serde_json::Value> = (1..=501)
+                        .map(|i| serde_json::json!({"type": "Item", "id": 80000 + i}))
+                        .collect();
+                    Ok(serde_json::json!([{
+                        "id": 7001,
+                        "name": "Huge Collection",
+                        "type": "ItemSet",
+                        "bits": bits
+                    }]))
+                }
+                "/achievements/categories/999999" => Err(CoreError::ApiError {
+                    status: 404,
+                    message: "no such id".into(),
+                }),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Duplicate exact category names ("Dragon Bash") MUST return ambiguity error with both IDs & group names
+        let dup_err = client
+            .get_achievement_category(None, "Dragon Bash", false, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("25") && dup_err.contains("Historical"));
+        assert!(dup_err.contains("231") && dup_err.contains("Festivals"));
+
+        // 2. Giant category (> MAX_CATEGORY_EXPANDED_BITS) omits bit expansion without fetching /items?ids=...
+        let giant = client
+            .get_achievement_category(None, "76", false, true, false)
+            .await
+            .unwrap();
+        assert!(giant["bits_omitted_reason"].as_str().unwrap().contains("501"));
+        assert!(giant["achievements"][0].get("bits").is_none());
+        assert_eq!(giant["achievements"][0]["total_bits_count"], 501);
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/items?ids=")),
+            "Should not fetch item bits when MAX_CATEGORY_EXPANDED_BITS is exceeded"
+        );
+
+        // 3. Repeated 404 numeric category ID hits upstream only once thanks to 60s negative cache
+        let err1 = client
+            .get_achievement_category(None, "999999", false, true, false)
+            .await
+            .unwrap_err();
+        let err2 = client
+            .get_achievement_category(None, "999999", false, true, false)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("999999"));
+        assert!(err2.to_string().contains("999999"));
+        assert_eq!(
+            req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/achievements/categories/999999")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_achievements_query_cap_and_blank_query_handling() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-cap",
+                    "name": "cap-key",
+                    "permissions": ["progression"]
+                })),
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 100, "current": 1, "max": 1, "done": true}
+                ])),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // > MAX_ACHIEVEMENT_QUERIES rejected immediately
+        let too_many: Vec<String> = (1..=51).map(|i| i.to_string()).collect();
+        let cap_err = client
+            .search_achievements("tok-cap", &too_many, true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(cap_err.contains("Too many achievement queries"));
+
+        // Blank/whitespace queries return 0 matches and do NOT trigger /achievements?ids=...
+        let blank_res = client
+            .search_achievements("tok-cap", &["", "   "], true, false)
+            .await
+            .unwrap();
+        assert_eq!(blank_res.len(), 2);
+        assert_eq!(blank_res[0].match_count, 0);
+        assert_eq!(blank_res[1].match_count, 0);
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/achievements?ids="))
+        );
     }
 
     #[test]
@@ -9364,6 +9645,11 @@ mod tests {
                 AchievementTier { count: 10, points: 2 },
             ],
             point_cap: Some(15),
+            bits: vec![AchievementBit {
+                bit_type: "Text".into(),
+                id: None,
+                text: Some("Step".into()),
+            }],
             ..Default::default()
         };
 
@@ -9391,46 +9677,119 @@ mod tests {
         };
         assert_eq!(compute_achievement_points(&rep, Some(&prog_at_max)), (6, Some(9)));
 
-        // Capped at point_cap=15 when repeated=10
-        let prog_capped = AccountAchievement {
+        // repeated=0 alongside current == max MUST still count the current cycle's tiers
+        let prog_zero_repeats = AccountAchievement {
             id: 500,
-            current: Some(0),
+            current: Some(10),
             max: Some(10),
-            done: true,
+            done: false,
+            bits: vec![],
+            repeated: Some(0),
+            unlocked: None,
+        };
+        assert_eq!(compute_achievement_points(&rep, Some(&prog_zero_repeats)), (3, Some(12)));
+
+        // Capped at point_cap=15 when repeated=10, EVEN when done flipped back to false mid-cycle!
+        let prog_capped_mid_cycle = AccountAchievement {
+            id: 500,
+            current: Some(2),
+            max: Some(10),
+            done: false,
             bits: vec![],
             repeated: Some(10),
             unlocked: None,
         };
-        assert_eq!(compute_achievement_points(&rep, Some(&prog_capped)), (15, Some(0)));
-        assert!(is_achievement_fully_complete(&rep, Some(&prog_capped)));
+        assert_eq!(
+            compute_achievement_points(&rep, Some(&prog_capped_mid_cycle)),
+            (15, Some(0))
+        );
+        assert!(is_achievement_fully_complete(&rep, Some(&prog_capped_mid_cycle)));
+        assert!(!should_include_bits(&rep, Some(&prog_capped_mid_cycle), true));
         assert!(!is_achievement_fully_complete(&rep, Some(&prog_in_cycle)));
+        assert!(should_include_bits(&rep, Some(&prog_in_cycle), true));
 
-        // Uncapped repeatable (point_cap = -1) returns remaining = None
+        // Uncapped repeatable (point_cap = -1) returns remaining = None and is never fully complete
         let uncapped = AchievementDef {
             point_cap: Some(-1),
             ..rep
         };
         assert_eq!(compute_achievement_points(&uncapped, Some(&prog_in_cycle)), (7, None));
         assert!(!is_achievement_fully_complete(&uncapped, Some(&prog_in_cycle)));
+
+        // "Pick 5 of 10" meta-achievement clamps implicit completed_bits_count to max=5
+        let meta = AchievementDef {
+            id: 600,
+            name: "Pick 5 of 10 Meta".into(),
+            bits: (0..10)
+                .map(|i| AchievementBit {
+                    bit_type: "Text".into(),
+                    id: None,
+                    text: Some(format!("Opt {i}")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let meta_done = AccountAchievement {
+            id: 600,
+            current: Some(5),
+            max: Some(5),
+            done: true,
+            bits: vec![],
+            repeated: None,
+            unlocked: None,
+        };
+        let formatted = format_achievement_status(
+            &meta,
+            Some(&meta_done),
+            true,
+            true,
+            None,
+            &HashMap::new(),
+            &AchievementResolutionContext::default(),
+        );
+        assert_eq!(formatted["completed_bits_count"], 5);
+        assert_eq!(formatted["total_bits_count"], 10);
+        assert!(formatted.get("bits").is_none());
     }
 
     #[tokio::test]
     async fn test_check_unlocks_skins_by_ids_and_cached_item_names() {
         let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
-        // Pre-populate item_cache with a Wintersday skin item
+        // Pre-populate item_cache with realistic GW2 schemas:
+        // 1) Armor item with top-level `default_skin`
+        // 2) Transmutation Consumable item with `details.skins` array
         cache
-            .put_items(&[ItemInfo {
-                id: 77650,
-                name: "Rime-Rimmed Mariner's Rebreather".into(),
-                description: None,
-                item_type: "Armor".into(),
-                rarity: "Exotic".into(),
-                level: 80,
-                vendor_value: 0,
-                chat_link: None,
-                flags: vec![],
-                details: Some(serde_json::json!({"type": "HelmAquatic", "default_skin": 6245})),
-            }])
+            .put_items(&[
+                ItemInfo {
+                    id: 77650,
+                    name: "Rime-Rimmed Mariner's Rebreather".into(),
+                    description: None,
+                    item_type: "Armor".into(),
+                    rarity: "Exotic".into(),
+                    level: 80,
+                    vendor_value: 0,
+                    chat_link: None,
+                    flags: vec![],
+                    default_skin: Some(6245),
+                    details: Some(serde_json::json!({"type": "HelmAquatic"})),
+                },
+                ItemInfo {
+                    id: 77660,
+                    name: "Winter's Presence Skin".into(),
+                    description: None,
+                    item_type: "Consumable".into(),
+                    rarity: "Exotic".into(),
+                    level: 0,
+                    vendor_value: 0,
+                    chat_link: None,
+                    flags: vec![],
+                    default_skin: None,
+                    details: Some(serde_json::json!({
+                        "type": "Transmutation",
+                        "skins": [6577, 6583]
+                    })),
+                },
+            ])
             .await
             .unwrap();
 
@@ -9440,7 +9799,7 @@ mod tests {
                 "name": "skins-key",
                 "permissions": ["unlocks"]
             })),
-            "/account/skins" => Ok(serde_json::json!([6245, 7000])),
+            "/account/skins" => Ok(serde_json::json!([6245, 6577, 7000])),
             "/skins?ids=6245,6246" => Ok(serde_json::json!([
                 {"id": 6245, "name": "Rime-Rimmed Mariner's Rebreather"},
                 {"id": 6246, "name": "Winter's Presence"}
@@ -9448,6 +9807,11 @@ mod tests {
             "/skins?ids=6245" => Ok(serde_json::json!([
                 {"id": 6245, "name": "Rime-Rimmed Mariner's Rebreather"}
             ])),
+            "/skins?ids=6577,6583" => Ok(serde_json::json!([
+                {"id": 6577, "name": "Winter's Presence (Light)"},
+                {"id": 6583, "name": "Winter's Presence (Medium)"}
+            ])),
+            p if p.starts_with("/skins?ids=") => Ok(serde_json::json!([])),
             other => Err(CoreError::ApiError {
                 status: 404,
                 message: format!("unexpected path: {other}"),
@@ -9460,7 +9824,7 @@ mod tests {
             .check_unlocks("tok-skins", "skins", Some("6245, 6246"), false)
             .await
             .unwrap();
-        assert_eq!(by_ids["total_unlocked"], 2);
+        assert_eq!(by_ids["total_unlocked"], 3);
         assert_eq!(by_ids["matches"][0]["id"], 6245);
         assert_eq!(by_ids["matches"][0]["name"], "Rime-Rimmed Mariner's Rebreather");
         assert_eq!(by_ids["matches"][0]["unlocked"], true);
@@ -9468,16 +9832,45 @@ mod tests {
         assert_eq!(by_ids["matches"][1]["name"], "Winter's Presence");
         assert_eq!(by_ids["matches"][1]["unlocked"], false);
 
-        // 2. Name substring via item_cache default_skin
-        let by_name = client
+        // 2. Comma/space-only query returns empty matches + hint without falling through to item search
+        let commas_only = client
+            .check_unlocks("tok-skins", "skins", Some(", ,"), false)
+            .await
+            .unwrap();
+        assert!(commas_only["matches"].as_array().unwrap().is_empty());
+        assert!(commas_only.get("hint").is_some());
+
+        // 3. >200 unique numeric skin IDs signals truncation cleanly
+        let many_ids: String = (1..=205).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let trunc = client
+            .check_unlocks("tok-skins", "skins", Some(&many_ids), false)
+            .await
+            .unwrap();
+        assert_eq!(trunc["matches"].as_array().unwrap().len(), 200);
+        assert_eq!(trunc["truncated"], true);
+        assert_eq!(trunc["total_requested_ids"], 205);
+
+        // 4. Name substring via item_cache top-level `default_skin`
+        let by_default_skin = client
             .check_unlocks("tok-skins", "skins", Some("rime-rimmed"), false)
             .await
             .unwrap();
-        assert_eq!(by_name["matches"].as_array().unwrap().len(), 1);
-        assert_eq!(by_name["matches"][0]["id"], 6245);
-        assert_eq!(by_name["matches"][0]["unlocked"], true);
+        assert_eq!(by_default_skin["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(by_default_skin["matches"][0]["id"], 6245);
+        assert_eq!(by_default_skin["matches"][0]["unlocked"], true);
 
-        // 3. Name substring miss returns helpful hint
+        // 5. Name substring via item_cache Transmutation `details.skins`
+        let by_transmute = client
+            .check_unlocks("tok-skins", "skins", Some("winter's presence"), false)
+            .await
+            .unwrap();
+        assert_eq!(by_transmute["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(by_transmute["matches"][0]["id"], 6577);
+        assert_eq!(by_transmute["matches"][0]["unlocked"], true);
+        assert_eq!(by_transmute["matches"][1]["id"], 6583);
+        assert_eq!(by_transmute["matches"][1]["unlocked"], false);
+
+        // 6. Name substring miss returns helpful hint
         let miss = client
             .check_unlocks("tok-skins", "skins", Some("nonexistent-skin"), false)
             .await

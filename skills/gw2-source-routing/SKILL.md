@@ -84,7 +84,7 @@ For requests that blend **game context** with **account or market state**, dispa
    - Leave `force_refresh` omitted (`false`) by default.
    - Pass `force_refresh: true` **only** when the user explicitly reports a recent in-game change (bought/sold, crafted, looted, swapped gear) or asks for a live refresh.
 4. **Recover cleanly from local `item_cache` misses**:
-   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, and `get_crafting_recipes` resolve against the local SQLite `item_cache`.
+   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, `get_crafting_recipes`, and `check_unlocks(category="skins", query=...)` resolve against the local SQLite `item_cache`.
    - If a name lookup returns empty or a not-found error, find the numeric GW2 item ID via `search_web` on `wiki.guildwars2.com` and re-call the MCP tool with the numeric ID (which fetches `/v2/items` live). Optionally note that `--sync-items=tradable` or `--sync-items` populates the local catalog.
 5. **Surface missing API key scopes transparently**:
    - If an MCP tool fails due to a missing permission (e.g., `builds`, `progression`, `tradingpost`, `unlocks`), report the exact missing scope to the user and do not guess the unavailable account data.
