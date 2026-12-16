@@ -11,7 +11,7 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
 - **Dual MCP Transports**:
   - **`stdio`** (`--stdio` or `MCP_TRANSPORT=stdio`) for desktop MCP clients and local editors.
   - **Streamable HTTP** (default, listening on `http://127.0.0.1:8080/mcp` with a `/health` endpoint) for remote/local HTTP MCP clients and multi-user setups.
-- **19 Official GW2 API v2 MCP Tools**:
+- **20 Official GW2 API v2 MCP Tools**:
   - **Account & Progression** *(requires GW2 API key; all tools cache authenticated responses locally for 150s and accept an optional `force_refresh: true` parameter to bypass the cache)*:
     - `get_account_summary` — account overview, expansions, fractal level, WvW rank, playtime, and API key permissions.
     - `get_wallet` — wallet currencies (gold, karma, laurels, astral acclaim, spirit shards, map currencies) with optional multi-filter matching (`filters`).
@@ -27,8 +27,9 @@ It connects AI assistants and MCP-compatible hosts (such as Claude Desktop, IDEs
     - `check_unlocks` — check account unlocks (`mounts`, `dyes`, `minis`, `gliders`, `titles`, `outfits`, `skins`; for `skins`, supports comma-separated numeric skin IDs or name substrings resolved via local `item_cache`).
     - `search_achievements` — batch-search account achievement progress for one or more names or IDs (`queries`) in a single call, with tiers, AP earned/remaining, repeatable counts/caps, prerequisites, rewards, and resolved collection bits (`include_bits`).
   - **Public Game Data** *(no API key required; tools that optionally enrich with account progress also accept `force_refresh: true`)*:
+    - `get_mastery_point_sources` — list all achievements across every category that award a Mastery Point in a region or expansion (`region`, e.g. `"Desert"` / `"Path of Fire"`, `"Maguuma"` / `"Heart of Thorns"`, `"Tyria"`, `"Jade"`, `"Sky"`, `"Wild"`, `"Magic"`), sorted with uncollected open-world Mastery Insights and nearly-completed achievements first (`only_incomplete`, `source_type`, `query`, `include_bits`); automatically annotates earned status, prerequisites, progress percentages, and region Mastery Point balances when an API key with `progression` scope is configured.
     - `list_achievement_categories` — browse or search GW2 achievement groups and categories (`/v2/achievements/groups` and `/v2/achievements/categories`), optionally filtered by `group` or `query` (e.g. Festivals, Wintersday, Collections, Daily).
-    - `get_achievement_category` — get all achievements and collections in a category (by numeric ID or category name, including 0-progress achievements), with tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits (`only_incomplete`, `include_bits`); automatically annotates account progress and category AP summaries when an API key with `progression` scope is configured.
+    - `get_achievement_category` — get all achievements and collections in a category (by numeric ID or category name, including 0-progress achievements), with tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits (`only_incomplete`, `only_mastery_points`, `include_bits`); automatically annotates account progress and category AP summaries when an API key with `progression` scope is configured.
     - `get_daily_fractals` — today's active Daily and Daily Recommended Fractals (`/v2/achievements/categories/88`); automatically annotates account completion status and fractal level when an API key with `progression` scope is configured.
     - `lookup_item` — look up item definitions by numeric item ID (live `/v2/items`) or name substring (local SQLite `item_cache`).
     - `get_tp_prices` — live Trading Post buy/sell prices by item IDs or cached item names.
