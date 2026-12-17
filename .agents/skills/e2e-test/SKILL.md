@@ -30,7 +30,7 @@ git diff main...HEAD --stat
 Determine which tools and entry points were touched:
 
 - **`crates/guild-wars-2-mcp/src/server.rs`**: Every added, removed, or modified `#[tool(...)]` handler or argument struct must be tested.
-- **`crates/gw2-core/src/gw2.rs`**: Map each changed `Gw2Client` method to the tool(s) that call it (`get_account_summary`, `get_wallet`, `search_owned_items`, `list_characters`, `get_character_details`, `get_character_inventory`, `get_wizards_vault`, `get_daily_fractals`, `get_daily_weekly_progress`, `get_masteries`, `get_legendary_armory`, `get_trading_post_activity`, `check_unlocks`, `list_achievement_categories`, `get_achievement_category`, `search_achievements`, `lookup_item`, `get_tp_prices`, `get_crafting_recipes`, or `--sync-items`).
+- **`crates/gw2-core/src/gw2.rs`**: Map each changed `Gw2Client` method to the tool(s) that call it (`get_account_summary`, `get_wallet`, `search_owned_items`, `list_characters`, `get_character_details`, `get_character_inventory`, `get_wizards_vault`, `get_daily_fractals`, `get_daily_weekly_progress`, `get_masteries`, `get_mastery_point_sources`, `get_legendary_armory`, `get_trading_post_activity`, `check_unlocks`, `list_achievement_categories`, `get_achievement_category`, `search_achievements`, `lookup_item`, `get_tp_prices`, `get_crafting_recipes`, or `--sync-items`).
 - **`crates/gw2-core/src/cache.rs` or `crates/gw2-core/src/format.rs`**: Test a representative public tool (`lookup_item`, `get_tp_prices`, `get_crafting_recipes`) plus at least one account tool if `GW2_API_KEY` is configured.
 - **`crates/guild-wars-2-mcp/src/main.rs`**: Also run `http-smoke` (and test `--sync-items` validation if CLI parsing changed).
 - If no files are modified and the user asked for a general E2E check, run a smoke suite covering the public tools (plus `get_account_summary` / `list_characters` if `GW2_API_KEY` is set).
@@ -66,7 +66,7 @@ Verify:
 
 ### 4. Check API Key and Network Availability
 
-- **Public tools** (`list_achievement_categories`, `get_achievement_category`, `get_daily_fractals`, `lookup_item`, `get_tp_prices`, `get_crafting_recipes`): Require outbound network access to `api.guildwars2.com/v2` (and `data/gw2_cache.db` for name-based queries), but **no** `GW2_API_KEY` (`get_achievement_category` and `get_daily_fractals` automatically enrich output with account progress when `GW2_API_KEY` is configured).
+- **Public tools** (`get_mastery_point_sources`, `list_achievement_categories`, `get_achievement_category`, `get_daily_fractals`, `lookup_item`, `get_tp_prices`, `get_crafting_recipes`): Require outbound network access to `api.guildwars2.com/v2` (and `data/gw2_cache.db` for name-based queries), but **no** `GW2_API_KEY` (`get_mastery_point_sources`, `get_achievement_category`, and `get_daily_fractals` automatically enrich output with account progress when `GW2_API_KEY` is configured).
 - **Account-scoped tools** (`get_account_summary`, `get_wallet`, `search_owned_items`, `list_characters`, `get_character_details`, `get_character_inventory`, `get_wizards_vault`, `get_daily_weekly_progress`, `get_masteries`, `get_legendary_armory`, `get_trading_post_activity`, `check_unlocks`, `search_achievements`): Require `GW2_API_KEY` in `.env` or the shell environment, plus outbound network access.
 
 Check whether `GW2_API_KEY` is configured **without printing its value**:

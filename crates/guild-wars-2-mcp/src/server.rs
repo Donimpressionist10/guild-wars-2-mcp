@@ -140,6 +140,9 @@ pub struct AchievementCategoryArgs {
     /// When true (and account progress is available), omit non-repeatable completed achievements and AP-capped repeatables so only actionable achievements remain (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub only_incomplete: bool,
+    /// When true, only return achievements that award a Mastery Point (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub only_mastery_points: bool,
     /// Include resolved collection/checklist bits (item, skin, mini, text names + done status) for incomplete achievements (default: true).
     #[serde(
         default = "default_true",
@@ -201,6 +204,30 @@ pub struct MasteriesArgs {
     #[serde(default)]
     pub query: Option<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MasteryPointSourcesArgs {
+    /// Mastery region or expansion to list Mastery Point sources for (e.g. "Tyria", "Maguuma", "Heart of Thorns", "Desert", "Path of Fire", "Tundra", "Icebrood Saga", "Jade", "End of Dragons", "Sky", "Secrets of the Obscure", "Wild", "Janthir Wilds", "Magic", "Visions of Eternity").
+    pub region: String,
+    /// When true (and account progress is available), omit already-earned Mastery Point achievements so only remaining obtainable points are returned (default: true).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_bool_default_true"
+    )]
+    pub only_incomplete: bool,
+    /// Optional filter by source type: "all" (default), "insights" (open-world Mastery Insight commune points only), or "achievements" (non-insight achievements only).
+    #[serde(default)]
+    pub source_type: Option<String>,
+    /// Optional substring filter matching achievement name, category name, group name, or requirement (e.g. "Crystal Oasis", "Daybreak", "Griffon", "story").
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Include resolved collection/checklist bits for incomplete matched achievements (default: false to keep cross-category responses compact; set true when narrowing with query).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub include_bits: bool,
+    /// Bypass the local short-TTL account cache and fetch fresh account progress from the GW2 API (default: false).
     #[serde(default, deserialize_with = "deserialize_null_bool_default")]
     pub force_refresh: bool,
 }
@@ -511,6 +538,31 @@ impl Gw2McpServer {
         }
     }
 
+    #[tool(description = "List all achievements across every category that award a Mastery Point in a given region or expansion (e.g. \"Desert\" / \"Path of Fire\", \"Maguuma\" / \"Heart of Thorns\", \"Tyria\", \"Jade\", \"Sky\", \"Wild\", \"Magic\"), sorted with uncollected open-world Mastery Insights and nearly-completed achievements first. Works without an API key, and automatically annotates earned status, prerequisites, progress percentages, and region Mastery Point balances when an API key with 'progression' scope is configured.")]
+    async fn get_mastery_point_sources(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<MasteryPointSourcesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = self.resolve_api_key(&ctx).ok();
+        match self
+            .gw2
+            .get_mastery_point_sources(
+                key.as_deref(),
+                &args.region,
+                args.only_incomplete,
+                args.source_type.as_deref(),
+                args.query.as_deref(),
+                args.include_bits,
+                args.force_refresh,
+            )
+            .await
+        {
+            Ok(data) => Self::ok_json(data),
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
     #[tool(description = "Get all legendary items unlocked in the user's Legendary Armory with copy counts, max armory limits, item types/subtypes (e.g. Weapon/Sword, Armor/Heavy), and optional category or query filtering.")]
     async fn get_legendary_armory(
         &self,
@@ -591,7 +643,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get all achievements and collections in a GW2 achievement category (by numeric ID or category name, e.g. \"Wintersday Traditions\" or \"Wintersday Daily\"), including 0-progress achievements, tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits. Works without an API key, and automatically annotates account progress and category AP summaries when an API key with 'progression' scope is configured.")]
+    #[tool(description = "Get all achievements and collections in a GW2 achievement category (by numeric ID or category name, e.g. \"Wintersday Traditions\" or \"Wintersday Daily\"), including 0-progress achievements, tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection bits. Supports filtering by only_incomplete and only_mastery_points. Works without an API key, and automatically annotates account progress and category AP summaries when an API key with 'progression' scope is configured.")]
     async fn get_achievement_category(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -604,6 +656,7 @@ impl Gw2McpServer {
                 key.as_deref(),
                 &args.category,
                 args.only_incomplete,
+                args.only_mastery_points,
                 args.include_bits,
                 args.force_refresh,
             )
@@ -735,7 +788,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -748,6 +801,7 @@ mod tests {
             "get_daily_fractals",
             "get_daily_weekly_progress",
             "get_masteries",
+            "get_mastery_point_sources",
             "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",
@@ -837,15 +891,28 @@ mod tests {
             .unwrap_or_default();
         assert!(list_cat_required.is_empty());
 
-        // get_achievement_category: required `category`, optional `only_incomplete`, `include_bits`, `force_refresh`
+        // get_achievement_category: required `category`, optional `only_incomplete`, `only_mastery_points`, `include_bits`, `force_refresh`
         let get_cat_schema = schema_for("get_achievement_category");
         let get_cat_props = get_cat_schema["properties"].as_object().unwrap();
         assert_eq!(get_cat_props["category"]["type"], "string");
         assert_eq!(get_cat_props["only_incomplete"]["type"], "boolean");
+        assert_eq!(get_cat_props["only_mastery_points"]["type"], "boolean");
         assert_eq!(get_cat_props["include_bits"]["type"], "boolean");
         assert_eq!(get_cat_props["force_refresh"]["type"], "boolean");
         let get_cat_required = get_cat_schema["required"].as_array().unwrap();
         assert_eq!(get_cat_required, &vec![serde_json::json!("category")]);
+
+        // get_mastery_point_sources: required `region`, optional `only_incomplete`, `source_type`, `query`, `include_bits`, `force_refresh`
+        let mp_src_schema = schema_for("get_mastery_point_sources");
+        let mp_src_props = mp_src_schema["properties"].as_object().unwrap();
+        assert_eq!(mp_src_props["region"]["type"], "string");
+        assert_eq!(mp_src_props["only_incomplete"]["type"], "boolean");
+        assert!(mp_src_props.contains_key("source_type"));
+        assert!(mp_src_props.contains_key("query"));
+        assert_eq!(mp_src_props["include_bits"]["type"], "boolean");
+        assert_eq!(mp_src_props["force_refresh"]["type"], "boolean");
+        let mp_src_required = mp_src_schema["required"].as_array().unwrap();
+        assert_eq!(mp_src_required, &vec![serde_json::json!("region")]);
 
         // get_daily_weekly_progress: optional `categories: Vec<String>`
         let dw_schema = schema_for("get_daily_weekly_progress");
@@ -955,16 +1022,37 @@ mod tests {
             serde_json::from_str(r#"{"category":"Wintersday Traditions"}"#).unwrap();
         assert_eq!(get_cat_default.category, "Wintersday Traditions");
         assert!(!get_cat_default.only_incomplete);
+        assert!(!get_cat_default.only_mastery_points);
         assert!(get_cat_default.include_bits);
         assert!(!get_cat_default.force_refresh);
 
         let get_cat_nulls: AchievementCategoryArgs = serde_json::from_str(
-            r#"{"category":"98","only_incomplete":null,"include_bits":null,"force_refresh":null}"#,
+            r#"{"category":"98","only_incomplete":null,"only_mastery_points":null,"include_bits":null,"force_refresh":null}"#,
         )
         .unwrap();
         assert!(!get_cat_nulls.only_incomplete);
+        assert!(!get_cat_nulls.only_mastery_points);
         assert!(get_cat_nulls.include_bits);
         assert!(!get_cat_nulls.force_refresh);
+
+        let mp_src_default: MasteryPointSourcesArgs =
+            serde_json::from_str(r#"{"region":"Path of Fire"}"#).unwrap();
+        assert_eq!(mp_src_default.region, "Path of Fire");
+        assert!(mp_src_default.only_incomplete);
+        assert!(mp_src_default.source_type.is_none());
+        assert!(mp_src_default.query.is_none());
+        assert!(!mp_src_default.include_bits);
+        assert!(!mp_src_default.force_refresh);
+
+        let mp_src_nulls: MasteryPointSourcesArgs = serde_json::from_str(
+            r#"{"region":"Desert","only_incomplete":null,"source_type":"insights","query":"Crystal Oasis","include_bits":null,"force_refresh":null}"#,
+        )
+        .unwrap();
+        assert!(mp_src_nulls.only_incomplete);
+        assert_eq!(mp_src_nulls.source_type.as_deref(), Some("insights"));
+        assert_eq!(mp_src_nulls.query.as_deref(), Some("Crystal Oasis"));
+        assert!(!mp_src_nulls.include_bits);
+        assert!(!mp_src_nulls.force_refresh);
 
         let default_refresh: RefreshArgs = serde_json::from_str("{}").unwrap();
         assert!(!default_refresh.force_refresh);
@@ -1081,6 +1169,7 @@ mod tests {
             "get_daily_fractals",
             "get_daily_weekly_progress",
             "get_masteries",
+            "get_mastery_point_sources",
             "get_legendary_armory",
             "get_trading_post_activity",
             "check_unlocks",

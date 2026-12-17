@@ -1,10 +1,11 @@
 use chrono::{DateTime, Timelike, Utc};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::cache::CacheStore;
 use crate::error::{CoreError, Result};
@@ -21,6 +22,8 @@ const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
 const WIZARDS_VAULT_SEASON_TTL_SECS: i64 = 6 * 3600;
 const ACHIEVEMENT_CATALOG_TTL_SECS: i64 = 6 * 3600;
 const ACHIEVEMENT_DEF_CACHE_NS: &str = "ach_def_v2";
+const MASTERY_POINT_INDEX_CACHE_KEY: &str = "mastery_point_sources_index_v1";
+const MASTERY_INDEX_FETCH_CONCURRENCY: usize = 4;
 const NEGATIVE_CACHE_TTL_SECS: i64 = 60;
 const DAILY_ROTATION_TTL_SECS: i64 = 300;
 const DAILY_FRACTALS_CATEGORY_ID: u64 = 88;
@@ -111,6 +114,7 @@ pub struct Gw2Client {
     http: Client,
     cache: CacheStore,
     limiter: Arc<Mutex<RateLimiter>>,
+    mastery_index_lock: Arc<Mutex<()>>,
     base_url: String,
     #[cfg(test)]
     mock_responder: Option<MockResponder>,
@@ -573,6 +577,8 @@ pub struct MasteryPointRegionTotal {
 pub struct AccountMasteryPoints {
     #[serde(default)]
     pub totals: Vec<MasteryPointRegionTotal>,
+    #[serde(default)]
+    pub unlocked: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +686,72 @@ struct AchievementResolutionContext {
     prereq_defs: HashMap<u64, AchievementDef>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MasteryPointIndexReward {
+    #[serde(default)]
+    id: Option<u64>,
+    region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MasteryPointIndexEntry {
+    achievement_id: u64,
+    rewards: Vec<MasteryPointIndexReward>,
+    #[serde(default)]
+    category_id: Option<u64>,
+    #[serde(default)]
+    category_name: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    group_name: Option<String>,
+    #[serde(default)]
+    group_order: u32,
+    #[serde(default)]
+    category_order: u32,
+    #[serde(default)]
+    achievement_order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MasteryPointIndex {
+    #[serde(default)]
+    available_regions: Vec<String>,
+    #[serde(default)]
+    entries: Vec<MasteryPointIndexEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasterySourceTypeFilter {
+    All,
+    Insights,
+    Achievements,
+}
+
+impl MasterySourceTypeFilter {
+    fn parse(raw: Option<&str>) -> Result<Self> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::All);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "insights" | "insight" => Ok(Self::Insights),
+            "achievements" | "achievement" => Ok(Self::Achievements),
+            _ => Err(CoreError::Other(format!(
+                "Unsupported source_type '{trimmed}'. Supported: all, insights, achievements."
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Insights => "insights",
+            Self::Achievements => "achievements",
+        }
+    }
+}
+
 // === Concise LLM-Friendly Summaries ===
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -728,6 +800,7 @@ impl Gw2Client {
             http,
             cache,
             limiter: Arc::new(Mutex::new(RateLimiter::new(150.0, 4.5))),
+            mastery_index_lock: Arc::new(Mutex::new(())),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             #[cfg(test)]
             mock_responder: None,
@@ -1020,6 +1093,285 @@ impl Gw2Client {
             );
         }
         Ok(categories)
+    }
+
+    async fn get_mastery_point_sources_index(&self) -> Result<MasteryPointIndex> {
+        match self
+            .cache
+            .get_json::<MasteryPointIndex>("static", MASTERY_POINT_INDEX_CACHE_KEY)
+            .await
+        {
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to read mastery point sources index from SQLite cache; rebuilding"
+                );
+            }
+        }
+
+        // Single-flight lock prevents cold-start thundering herd / rate-limit amplification
+        // when concurrent requests arrive in Streamable HTTP mode.
+        let _guard = self.mastery_index_lock.lock().await;
+        if let Ok(Some(cached)) = self
+            .cache
+            .get_json::<MasteryPointIndex>("static", MASTERY_POINT_INDEX_CACHE_KEY)
+            .await
+        {
+            return Ok(cached);
+        }
+
+        let (groups, categories) = tokio::try_join!(
+            self.get_all_achievement_groups(),
+            self.get_all_achievement_categories(),
+        )?;
+
+        struct CategoryPlacement {
+            category_id: u64,
+            category_name: String,
+            group_id: Option<String>,
+            group_name: Option<String>,
+            group_order: u32,
+            category_order: u32,
+            achievement_order: usize,
+        }
+
+        let cat_by_id: HashMap<u64, &AchievementCategory> =
+            categories.iter().map(|c| (c.id, c)).collect();
+
+        let mut sorted_groups = groups;
+        sorted_groups.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut assigned_cat_ids: HashSet<u64> = HashSet::new();
+        let mut placements: HashMap<u64, CategoryPlacement> = HashMap::new();
+        let mut all_ids: Vec<u64> = Vec::new();
+
+        for grp in &sorted_groups {
+            let mut grp_cats: Vec<&AchievementCategory> = grp
+                .categories
+                .iter()
+                .filter_map(|cid| cat_by_id.get(cid).copied())
+                .collect();
+            grp_cats.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+            for cat in grp_cats {
+                assigned_cat_ids.insert(cat.id);
+                for (ach_idx, &ach_id) in cat.achievements.iter().enumerate() {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        placements.entry(ach_id)
+                    {
+                        slot.insert(CategoryPlacement {
+                            category_id: cat.id,
+                            category_name: cat.name.clone(),
+                            group_id: Some(grp.id.clone()),
+                            group_name: Some(grp.name.clone()),
+                            group_order: grp.order,
+                            category_order: cat.order,
+                            achievement_order: ach_idx,
+                        });
+                        all_ids.push(ach_id);
+                    }
+                }
+            }
+        }
+
+        // Include any ungrouped categories as well so no mastery point source is missed.
+        let mut ungrouped_cats: Vec<&AchievementCategory> = categories
+            .iter()
+            .filter(|c| !assigned_cat_ids.contains(&c.id))
+            .collect();
+        ungrouped_cats.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        for cat in ungrouped_cats {
+            for (ach_idx, &ach_id) in cat.achievements.iter().enumerate() {
+                if let std::collections::hash_map::Entry::Vacant(slot) = placements.entry(ach_id) {
+                    slot.insert(CategoryPlacement {
+                        category_id: cat.id,
+                        category_name: cat.name.clone(),
+                        group_id: None,
+                        group_name: None,
+                        group_order: u32::MAX,
+                        category_order: cat.order,
+                        achievement_order: ach_idx,
+                    });
+                    all_ids.push(ach_id);
+                }
+            }
+        }
+
+        let keys: Vec<String> = all_ids.iter().map(u64::to_string).collect();
+        let cached_defs: HashMap<u64, AchievementDef> = match self
+            .cache
+            .get_json_many::<AchievementDef>(ACHIEVEMENT_DEF_CACHE_NS, &keys)
+            .await
+        {
+            Ok(cached) => cached.into_values().map(|d| (d.id, d)).collect(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to batch-read achievement definitions while building mastery index; fetching live"
+                );
+                HashMap::new()
+            }
+        };
+
+        let missing_ids: Vec<u64> = all_ids
+            .iter()
+            .copied()
+            .filter(|id| !cached_defs.contains_key(id))
+            .collect();
+
+        let mut newly_fetched_mastery_defs: Vec<AchievementDef> = Vec::new();
+        let mut mastery_defs: HashMap<u64, AchievementDef> = cached_defs
+            .into_iter()
+            .filter(|(_, d)| has_mastery_point_reward(d))
+            .collect();
+
+        if !missing_ids.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(MASTERY_INDEX_FETCH_CONCURRENCY));
+            let mut join_set: JoinSet<Result<Vec<AchievementDef>>> = JoinSet::new();
+
+            for chunk in missing_ids.chunks(200) {
+                let ids_param = chunk
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let client = self.clone();
+                let sem = Arc::clone(&semaphore);
+                join_set.spawn(async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| CoreError::Other(format!("Semaphore closed: {e}")))?;
+                    match client
+                        .get_json::<Vec<AchievementDef>>(&format!("/achievements?ids={ids_param}"), None)
+                        .await
+                    {
+                        Ok(fetched) => Ok(fetched),
+                        Err(CoreError::ApiError { status: 404, .. }) => Ok(Vec::new()),
+                        Err(e) => Err(e),
+                    }
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                let batch = match joined {
+                    Ok(Ok(defs)) => defs,
+                    Ok(Err(e)) => {
+                        join_set.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        join_set.abort_all();
+                        return Err(CoreError::Other(format!(
+                            "Failed to join mastery index fetch task: {e}"
+                        )));
+                    }
+                };
+                for def in batch {
+                    if has_mastery_point_reward(&def) {
+                        newly_fetched_mastery_defs.push(def.clone());
+                        mastery_defs.insert(def.id, def);
+                    }
+                }
+            }
+        }
+
+        if !newly_fetched_mastery_defs.is_empty() {
+            let cache_entries: Vec<(String, &AchievementDef)> = newly_fetched_mastery_defs
+                .iter()
+                .map(|d| (d.id.to_string(), d))
+                .collect();
+            if let Err(err) = self
+                .cache
+                .set_json_many(
+                    ACHIEVEMENT_DEF_CACHE_NS,
+                    &cache_entries,
+                    STATIC_DEF_TTL_SECS * 7,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to batch-write mastery achievement definitions to SQLite cache"
+                );
+            }
+        }
+
+        let mut regions_set: BTreeSet<String> = BTreeSet::new();
+        let mut entries: Vec<MasteryPointIndexEntry> = Vec::with_capacity(mastery_defs.len());
+
+        for (ach_id, def) in mastery_defs {
+            let rewards: Vec<MasteryPointIndexReward> = def
+                .rewards
+                .iter()
+                .filter(|r| r.reward_type == "Mastery")
+                .filter_map(|r| {
+                    let region = r.region.as_deref()?.trim();
+                    if region.is_empty() {
+                        return None;
+                    }
+                    regions_set.insert(region.to_string());
+                    Some(MasteryPointIndexReward {
+                        id: r.id,
+                        region: region.to_string(),
+                    })
+                })
+                .collect();
+            if rewards.is_empty() {
+                continue;
+            }
+            let placement = placements.get(&ach_id);
+            entries.push(MasteryPointIndexEntry {
+                achievement_id: ach_id,
+                rewards,
+                category_id: placement.map(|p| p.category_id),
+                category_name: placement.map(|p| p.category_name.clone()),
+                group_id: placement.and_then(|p| p.group_id.clone()),
+                group_name: placement.and_then(|p| p.group_name.clone()),
+                group_order: placement.map(|p| p.group_order).unwrap_or(u32::MAX),
+                category_order: placement.map(|p| p.category_order).unwrap_or(u32::MAX),
+                achievement_order: placement.map(|p| p.achievement_order).unwrap_or(usize::MAX),
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            a.group_order
+                .cmp(&b.group_order)
+                .then_with(|| a.category_order.cmp(&b.category_order))
+                .then_with(|| a.category_id.cmp(&b.category_id))
+                .then_with(|| a.achievement_order.cmp(&b.achievement_order))
+                .then_with(|| a.achievement_id.cmp(&b.achievement_id))
+        });
+
+        let index = MasteryPointIndex {
+            available_regions: regions_set.into_iter().collect(),
+            entries,
+        };
+
+        if let Err(err) = self
+            .cache
+            .set_json(
+                "static",
+                MASTERY_POINT_INDEX_CACHE_KEY,
+                &index,
+                STATIC_DEF_TTL_SECS,
+            )
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                "Failed to write mastery point sources index to SQLite cache"
+            );
+        }
+
+        Ok(index)
     }
 
     async fn resolve_achievement_context(
@@ -3151,6 +3503,7 @@ impl Gw2Client {
         api_key: Option<&str>,
         category: &str,
         only_incomplete: bool,
+        only_mastery_points: bool,
         include_bits: bool,
         force_refresh: bool,
     ) -> Result<serde_json::Value> {
@@ -3357,7 +3710,7 @@ impl Gw2Client {
             }
         }
 
-        // Apply optional `only_incomplete` filter when account progress is available
+        // Apply optional `only_incomplete` and `only_mastery_points` filters
         let filtered_targets: Vec<(&AchievementDef, Option<&AccountAchievement>)> = ordered_defs
             .iter()
             .filter_map(|&def| {
@@ -3366,6 +3719,9 @@ impl Gw2Client {
                     && include_account_progress
                     && is_achievement_fully_complete(def, prog)
                 {
+                    return None;
+                }
+                if only_mastery_points && !has_mastery_point_reward(def) {
                     return None;
                 }
                 Some((def, prog))
@@ -3418,6 +3774,7 @@ impl Gw2Client {
             "total_achievements": ordered_defs.len(),
             "returned_achievements": achievements_json.len(),
             "only_incomplete": effective_only_incomplete,
+            "only_mastery_points": only_mastery_points,
             "account_progress_included": include_account_progress,
             "achievements": achievements_json,
         });
@@ -4159,6 +4516,561 @@ impl Gw2Client {
         Ok(payload)
     }
 
+    /// List all achievements across every category that award a Mastery Point in a given region
+    /// (e.g. "Desert" / "Path of Fire", "Maguuma" / "Heart of Thorns", "Tyria", "Jade", etc.).
+    /// Works without an API key; when an API key with `progression` scope is configured, joins
+    /// `/v2/account/achievements` and `/v2/account/mastery/points` to annotate earned status,
+    /// prerequisites, progress percentages, and region Mastery Point balances.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_mastery_point_sources(
+        &self,
+        api_key: Option<&str>,
+        region: &str,
+        only_incomplete: bool,
+        source_type: Option<&str>,
+        query: Option<&str>,
+        include_bits: bool,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value> {
+        let trimmed_region = region.trim();
+        if trimmed_region.is_empty() {
+            return Err(CoreError::Other(
+                "Mastery region cannot be empty. Examples: Tyria, Maguuma (Heart of Thorns), Desert (Path of Fire), Tundra (Icebrood Saga), Jade (End of Dragons), Sky (Secrets of the Obscure), Wild (Janthir Wilds), Magic (Visions of Eternity)."
+                    .into(),
+            ));
+        }
+        let region_filter = trimmed_region.to_lowercase();
+        let source_filter = MasterySourceTypeFilter::parse(source_type)?;
+        let query_filter = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let trimmed_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+
+        let index_fut = self.get_mastery_point_sources_index();
+        let account_fut = async {
+            let mut progress_map: Option<HashMap<u64, AccountAchievement>> = None;
+            let mut acct_points: Option<AccountMasteryPoints> = None;
+            let mut account_progress_note: Option<String> = None;
+            let mut mastery_points_note: Option<String> = None;
+
+            if let Some(key) = trimmed_key {
+                match self
+                    .ensure_permissions(key, &["progression"], force_refresh)
+                    .await
+                {
+                    Ok(_) => {
+                        let (achs_res, pts_res) = tokio::join!(
+                            self.get_account_json::<Vec<AccountAchievement>>(
+                                "/account/achievements",
+                                key,
+                                force_refresh,
+                            ),
+                            self.get_account_json::<AccountMasteryPoints>(
+                                "/account/mastery/points",
+                                key,
+                                force_refresh,
+                            ),
+                        );
+                        match achs_res {
+                            Ok(achs) => {
+                                progress_map =
+                                    Some(achs.into_iter().map(|a| (a.id, a)).collect());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Failed to fetch /account/achievements for mastery point sources"
+                                );
+                                account_progress_note = Some(format!(
+                                    "Could not load account achievement progress: {err}"
+                                ));
+                            }
+                        }
+                        match pts_res {
+                            Ok(pts) => acct_points = Some(pts),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Failed to fetch /account/mastery/points for mastery point sources"
+                                );
+                                mastery_points_note = Some(format!(
+                                    "Could not load mastery point balances: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(CoreError::MissingPermission(scope)) => {
+                        account_progress_note = Some(format!(
+                            "API key is missing '{scope}' permission; returning public Mastery Point sources without account progress."
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to validate API key for mastery point sources"
+                        );
+                        account_progress_note = Some(format!(
+                            "Could not validate API key for progress; returning public Mastery Point sources only ({err})."
+                        ));
+                    }
+                }
+            }
+
+            (
+                progress_map,
+                acct_points,
+                account_progress_note,
+                mastery_points_note,
+            )
+        };
+
+        let (index_res, (progress_map, acct_points, account_progress_note, mastery_points_note)) =
+            tokio::join!(index_fut, account_fut);
+        let index = index_res?;
+
+        let matched_entries: Vec<&MasteryPointIndexEntry> = index
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .rewards
+                    .iter()
+                    .any(|r| mastery_region_matches(&r.region, &region_filter))
+            })
+            .collect();
+
+        if matched_entries.is_empty() {
+            let regions_hint = if index.available_regions.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Available regions: {}.",
+                    index.available_regions.join(", ")
+                )
+            };
+            return Err(CoreError::NotFound(format!(
+                "No Mastery Point sources matched region '{trimmed_region}'.{regions_hint}"
+            )));
+        }
+
+        let matched_regions: Vec<String> = matched_entries
+            .iter()
+            .flat_map(|e| e.rewards.iter())
+            .filter(|r| mastery_region_matches(&r.region, &region_filter))
+            .map(|r| r.region.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let matched_ids: Vec<u64> = matched_entries.iter().map(|e| e.achievement_id).collect();
+        let defs_by_id = self.get_achievement_defs_by_ids(&matched_ids).await?;
+
+        let include_account_progress = progress_map.is_some();
+        let unlocked_mp_set: Option<HashSet<u64>> = acct_points
+            .as_ref()
+            .map(|pts| pts.unlocked.iter().copied().collect());
+
+        struct EvaluatedSource<'a> {
+            entry: &'a MasteryPointIndexEntry,
+            def: &'a AchievementDef,
+            prog: Option<&'a AccountAchievement>,
+            mastery_point_ids: Vec<u64>,
+            mastery_point_count: usize,
+            is_insight: bool,
+            earned: bool,
+            is_in_progress: bool,
+            prerequisites_met: bool,
+            progress_bps: u32,
+            remaining_steps: u64,
+        }
+
+        struct CategoryStats {
+            group_order: u32,
+            category_order: u32,
+            category_id: Option<u64>,
+            group_name: Option<String>,
+            category_name: String,
+            total_sources: usize,
+            insights_count: usize,
+            completed_count: usize,
+            remaining_count: usize,
+            remaining_insights_count: usize,
+            in_progress_count: usize,
+        }
+
+        let mut total_sources = 0usize;
+        let mut total_insights = 0usize;
+        let mut completed_count = 0usize;
+        let mut remaining_count = 0usize;
+        let mut remaining_insights_count = 0usize;
+        let mut in_progress_count = 0usize;
+        let mut not_started_count = 0usize;
+        let mut cat_stats: BTreeMap<(u32, u32, Option<u64>, String), CategoryStats> =
+            BTreeMap::new();
+        let mut evaluated: Vec<EvaluatedSource<'_>> = Vec::with_capacity(matched_entries.len());
+
+        for entry in matched_entries {
+            let Some(def) = defs_by_id.get(&entry.achievement_id) else {
+                continue;
+            };
+            let region_rewards: Vec<&MasteryPointIndexReward> = entry
+                .rewards
+                .iter()
+                .filter(|r| mastery_region_matches(&r.region, &region_filter))
+                .collect();
+            let mastery_point_ids: Vec<u64> =
+                region_rewards.iter().filter_map(|r| r.id).collect();
+            let mastery_point_count = region_rewards.len().max(1);
+            let is_insight = is_mastery_insight(def);
+            let prog = progress_map.as_ref().and_then(|pm| pm.get(&def.id));
+
+            let earned = if include_account_progress {
+                prog.is_some_and(|p| p.done)
+                    || (!mastery_point_ids.is_empty()
+                        && unlocked_mp_set
+                            .as_ref()
+                            .is_some_and(|u| mastery_point_ids.iter().all(|id| u.contains(id))))
+            } else {
+                false
+            };
+
+            let prerequisites_met = if include_account_progress {
+                def.prerequisites.iter().all(|pid| {
+                    progress_map
+                        .as_ref()
+                        .and_then(|pm| pm.get(pid))
+                        .is_some_and(|p| p.done)
+                })
+            } else {
+                true
+            };
+
+            let progress_bps = if include_account_progress {
+                compute_achievement_progress_bps(def, prog, earned)
+            } else {
+                0
+            };
+            let remaining_steps = if include_account_progress {
+                remaining_achievement_steps(def, prog, earned)
+            } else {
+                u64::MAX
+            };
+            let is_in_progress = include_account_progress
+                && !earned
+                && prog.is_some_and(|p| {
+                    p.current.unwrap_or(0) > 0 || !p.bits.is_empty() || p.repeated.unwrap_or(0) > 0
+                });
+
+            total_sources += 1;
+            if is_insight {
+                total_insights += 1;
+            }
+            if include_account_progress {
+                if earned {
+                    completed_count += 1;
+                } else {
+                    remaining_count += 1;
+                    if is_insight {
+                        remaining_insights_count += 1;
+                    }
+                    if is_in_progress {
+                        in_progress_count += 1;
+                    } else {
+                        not_started_count += 1;
+                    }
+                }
+            }
+
+            let cat_name = entry
+                .category_name
+                .clone()
+                .unwrap_or_else(|| "Uncategorized".to_string());
+            let cat_key = (
+                entry.group_order,
+                entry.category_order,
+                entry.category_id,
+                cat_name.clone(),
+            );
+            let stat = cat_stats.entry(cat_key).or_insert_with(|| CategoryStats {
+                group_order: entry.group_order,
+                category_order: entry.category_order,
+                category_id: entry.category_id,
+                group_name: entry.group_name.clone(),
+                category_name: cat_name,
+                total_sources: 0,
+                insights_count: 0,
+                completed_count: 0,
+                remaining_count: 0,
+                remaining_insights_count: 0,
+                in_progress_count: 0,
+            });
+            stat.total_sources += 1;
+            if is_insight {
+                stat.insights_count += 1;
+            }
+            if include_account_progress {
+                if earned {
+                    stat.completed_count += 1;
+                } else {
+                    stat.remaining_count += 1;
+                    if is_insight {
+                        stat.remaining_insights_count += 1;
+                    }
+                    if is_in_progress {
+                        stat.in_progress_count += 1;
+                    }
+                }
+            }
+
+            evaluated.push(EvaluatedSource {
+                entry,
+                def,
+                prog,
+                mastery_point_ids,
+                mastery_point_count,
+                is_insight,
+                earned,
+                is_in_progress,
+                prerequisites_met,
+                progress_bps,
+                remaining_steps,
+            });
+        }
+
+        // Apply filters (`only_incomplete`, `source_type`, `query`)
+        let mut filtered: Vec<EvaluatedSource<'_>> = evaluated
+            .into_iter()
+            .filter(|src| {
+                if only_incomplete && include_account_progress && src.earned {
+                    return false;
+                }
+                match source_filter {
+                    MasterySourceTypeFilter::All => {}
+                    MasterySourceTypeFilter::Insights => {
+                        if !src.is_insight {
+                            return false;
+                        }
+                    }
+                    MasterySourceTypeFilter::Achievements => {
+                        if src.is_insight {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(ref qf) = query_filter {
+                    let matches = src.def.name.to_lowercase().contains(qf)
+                        || src.def.description.to_lowercase().contains(qf)
+                        || src.def.requirement.to_lowercase().contains(qf)
+                        || src
+                            .entry
+                            .category_name
+                            .as_deref()
+                            .is_some_and(|c| c.to_lowercase().contains(qf))
+                        || src
+                            .entry
+                            .group_name
+                            .as_deref()
+                            .is_some_and(|g| g.to_lowercase().contains(qf));
+                    if !matches {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        // Sort so the easiest/most actionable next Mastery Points surface first:
+        // 1. Incomplete before earned (when only_incomplete is false)
+        // 2. Prerequisites met before locked behind prerequisites
+        // 3. Bucket 0: open-world Insights, Bucket 1: in-progress (highest % then fewest steps),
+        //    Bucket 2: unstarted non-insight achievements
+        // 4. Deterministic Hero Panel category/achievement order
+        filtered.sort_by(|a, b| {
+            let bucket = |s: &EvaluatedSource<'_>| -> u8 {
+                if s.is_insight {
+                    0
+                } else if include_account_progress && !s.earned && s.is_in_progress {
+                    1
+                } else {
+                    2
+                }
+            };
+            let a_bucket = bucket(a);
+            let b_bucket = bucket(b);
+
+            a.earned
+                .cmp(&b.earned)
+                .then_with(|| b.prerequisites_met.cmp(&a.prerequisites_met))
+                .then_with(|| a_bucket.cmp(&b_bucket))
+                .then_with(|| {
+                    if a_bucket == 1 {
+                        b.progress_bps
+                            .cmp(&a.progress_bps)
+                            .then_with(|| a.remaining_steps.cmp(&b.remaining_steps))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.entry.group_order.cmp(&b.entry.group_order))
+                .then_with(|| a.entry.category_order.cmp(&b.entry.category_order))
+                .then_with(|| a.entry.category_id.cmp(&b.entry.category_id))
+                .then_with(|| a.entry.achievement_order.cmp(&b.entry.achievement_order))
+                .then_with(|| a.def.id.cmp(&b.def.id))
+        });
+
+        let targets: Vec<(&AchievementDef, Option<&AccountAchievement>)> =
+            filtered.iter().map(|s| (s.def, s.prog)).collect();
+
+        // Safeguard against rate-limit amplification and huge JSON payloads when include_bits is true
+        let candidate_bits_count: usize = targets
+            .iter()
+            .filter(|&&(def, prog)| should_include_bits(def, prog, include_bits))
+            .map(|&(def, _)| def.bits.len())
+            .sum();
+        let (effective_include_bits, bits_omitted_reason) =
+            if include_bits && candidate_bits_count > MAX_CATEGORY_EXPANDED_BITS {
+                (
+                    false,
+                    Some(format!(
+                        "Matched Mastery Point sources have {candidate_bits_count} expandable collection bits across {} achievements (limit: {MAX_CATEGORY_EXPANDED_BITS}). Narrow with query or inspect specific achievement IDs with search_achievements.",
+                        targets.len()
+                    )),
+                )
+            } else {
+                (include_bits, None)
+            };
+
+        let ctx = self
+            .resolve_achievement_context(&targets, &defs_by_id, effective_include_bits)
+            .await;
+
+        let sources_json: Vec<serde_json::Value> = filtered
+            .iter()
+            .map(|src| {
+                let mut obj = format_achievement_status(
+                    src.def,
+                    src.prog,
+                    include_account_progress,
+                    effective_include_bits,
+                    progress_map.as_ref(),
+                    &defs_by_id,
+                    &ctx,
+                );
+                if let Some(ref group) = src.entry.group_name {
+                    obj["group"] = serde_json::Value::String(group.clone());
+                }
+                if let Some(cid) = src.entry.category_id {
+                    obj["category_id"] = serde_json::json!(cid);
+                }
+                if let Some(ref cname) = src.entry.category_name {
+                    obj["category"] = serde_json::Value::String(cname.clone());
+                }
+                obj["is_insight"] = serde_json::Value::Bool(src.is_insight);
+                obj["mastery_point_ids"] = serde_json::json!(src.mastery_point_ids);
+                obj["mastery_point_count"] = serde_json::json!(src.mastery_point_count);
+                if include_account_progress {
+                    obj["mastery_point_earned"] = serde_json::Value::Bool(src.earned);
+                    obj["prerequisites_met"] = serde_json::Value::Bool(src.prerequisites_met);
+                    obj["progress_pct"] = serde_json::json!(f64::from(src.progress_bps) / 10.0);
+                }
+                obj
+            })
+            .collect();
+
+        let categories_breakdown: Vec<serde_json::Value> = cat_stats
+            .into_values()
+            .filter(|st| {
+                if only_incomplete && include_account_progress {
+                    st.remaining_count > 0
+                } else {
+                    true
+                }
+            })
+            .map(|st| {
+                let _ = (st.group_order, st.category_order);
+                let mut entry = serde_json::json!({
+                    "category": st.category_name,
+                    "total_sources": st.total_sources,
+                    "insights_count": st.insights_count,
+                });
+                if let Some(cid) = st.category_id {
+                    entry["category_id"] = serde_json::json!(cid);
+                }
+                if let Some(ref grp) = st.group_name {
+                    entry["group"] = serde_json::Value::String(grp.clone());
+                }
+                if include_account_progress {
+                    entry["completed_count"] = serde_json::json!(st.completed_count);
+                    entry["remaining_count"] = serde_json::json!(st.remaining_count);
+                    entry["remaining_insights_count"] =
+                        serde_json::json!(st.remaining_insights_count);
+                    entry["in_progress_count"] = serde_json::json!(st.in_progress_count);
+                }
+                entry
+            })
+            .collect();
+
+        let mastery_point_balances: Option<Vec<serde_json::Value>> = acct_points.map(|pts| {
+            pts.totals
+                .into_iter()
+                .filter(|t| mastery_region_matches(&t.region, &region_filter))
+                .map(|t| {
+                    serde_json::json!({
+                        "region": t.region,
+                        "spent": t.spent,
+                        "earned": t.earned,
+                        "available": t.earned.saturating_sub(t.spent),
+                    })
+                })
+                .collect()
+        });
+
+        let effective_only_incomplete = only_incomplete && include_account_progress;
+        let mut summary = serde_json::json!({
+            "total_sources": total_sources,
+            "total_insights": total_insights,
+            "returned_count": sources_json.len(),
+        });
+        if include_account_progress {
+            summary["completed_count"] = serde_json::json!(completed_count);
+            summary["remaining_count"] = serde_json::json!(remaining_count);
+            summary["remaining_insights_count"] = serde_json::json!(remaining_insights_count);
+            summary["in_progress_count"] = serde_json::json!(in_progress_count);
+            summary["not_started_count"] = serde_json::json!(not_started_count);
+        }
+
+        let mut payload = serde_json::json!({
+            "region_query": trimmed_region,
+            "matched_regions": matched_regions,
+            "only_incomplete": effective_only_incomplete,
+            "source_type": source_filter.as_str(),
+            "account_progress_included": include_account_progress,
+            "summary": summary,
+            "categories_breakdown": categories_breakdown,
+            "sources": sources_json,
+        });
+
+        if let Some(balances) = mastery_point_balances {
+            payload["mastery_point_balances"] = serde_json::Value::Array(balances);
+        }
+        if only_incomplete && !include_account_progress {
+            payload["only_incomplete_note"] = serde_json::json!(
+                "only_incomplete requires account progress ('progression' scope); returning all Mastery Point sources for this region."
+            );
+        }
+        if let Some(reason) = bits_omitted_reason {
+            payload["bits_omitted_reason"] = serde_json::Value::String(reason);
+        }
+        if let Some(note) = account_progress_note {
+            payload["account_progress_note"] = serde_json::Value::String(note);
+        }
+        if let Some(note) = mastery_points_note {
+            payload["mastery_points_note"] = serde_json::Value::String(note);
+        }
+
+        Ok(payload)
+    }
+
     /// Get all legendary items unlocked in the account's Legendary Armory with copy counts,
     /// max counts, and resolved item types/subtypes.
     pub async fn get_legendary_armory(
@@ -4722,6 +5634,83 @@ fn mastery_region_matches(api_region: &str, filter_lower: &str) -> bool {
         return true;
     }
     false
+}
+
+fn has_mastery_point_reward(def: &AchievementDef) -> bool {
+    def.rewards.iter().any(|r| r.reward_type == "Mastery")
+}
+
+fn is_mastery_insight(def: &AchievementDef) -> bool {
+    let max_tier_count = def.tiers.iter().map(|t| t.count).max().unwrap_or(0);
+    if def.bits.len() > 1 || max_tier_count > 1 {
+        return false;
+    }
+    let name_lower = def.name.to_lowercase();
+    let req_lower = def.requirement.to_lowercase();
+    name_lower.contains("insight:")
+        || req_lower.contains("mastery insight")
+        || (name_lower.contains("insight") && req_lower.contains("commune"))
+}
+
+fn compute_achievement_progress_bps(
+    def: &AchievementDef,
+    prog: Option<&AccountAchievement>,
+    earned: bool,
+) -> u32 {
+    if earned {
+        return 1000;
+    }
+    let Some(p) = prog else {
+        return 0;
+    };
+    if let (Some(cur), Some(max)) = (p.current, p.max)
+        && max > 0
+    {
+        let clamped = cur.min(max) as u128;
+        let denom = max as u128;
+        return ((clamped * 1000 + denom / 2) / denom) as u32;
+    }
+    if !def.bits.is_empty() && !p.bits.is_empty() {
+        let tier_target = def.tiers.iter().map(|t| t.count).max().unwrap_or(0);
+        let target = if tier_target > 0 {
+            tier_target
+        } else {
+            def.bits.len() as u64
+        };
+        if target > 0 {
+            let done = (p.bits.len() as u64).min(target) as u128;
+            let denom = target as u128;
+            return ((done * 1000 + denom / 2) / denom) as u32;
+        }
+    }
+    0
+}
+
+fn remaining_achievement_steps(
+    def: &AchievementDef,
+    prog: Option<&AccountAchievement>,
+    earned: bool,
+) -> u64 {
+    if earned {
+        return 0;
+    }
+    if let Some(p) = prog
+        && let (Some(cur), Some(max)) = (p.current, p.max)
+        && max > 0
+    {
+        return max.saturating_sub(cur);
+    }
+    let tier_target = def.tiers.iter().map(|t| t.count).max().unwrap_or(0);
+    let target = if tier_target > 0 {
+        tier_target
+    } else {
+        def.bits.len() as u64
+    };
+    if target > 0 {
+        let done = prog.map(|p| p.bits.len() as u64).unwrap_or(0);
+        return target.saturating_sub(done);
+    }
+    u64::MAX
 }
 
 fn filter_wallet_entries<S: AsRef<str>>(
@@ -9378,7 +10367,7 @@ mod tests {
 
         // 1. Ambiguous category name returns helpful error listing candidate IDs
         let ambig = client
-            .get_achievement_category(Some("tok"), "Wintersday", false, true, false)
+            .get_achievement_category(Some("tok"), "Wintersday", false, false, true, false)
             .await
             .unwrap_err();
         let ambig_msg = ambig.to_string();
@@ -9387,7 +10376,7 @@ mod tests {
 
         // 2. Exact name match with account progress includes unstarted 1004, resolves bits/rewards/prereqs, and computes AP summary
         let full = client
-            .get_achievement_category(Some("tok"), "Wintersday Traditions", false, true, false)
+            .get_achievement_category(Some("tok"), "Wintersday Traditions", false, false, true, false)
             .await
             .unwrap();
         assert_eq!(full["category_id"], 98);
@@ -9448,7 +10437,7 @@ mod tests {
 
         // 3. only_incomplete=true drops completed non-repeatable 1002, keeps 1001, 1003 (30 AP left), and 1004
         let inc = client
-            .get_achievement_category(Some("tok"), "98", true, false, false)
+            .get_achievement_category(Some("tok"), "98", true, false, false, false)
             .await
             .unwrap();
         assert_eq!(inc["total_achievements"], 4);
@@ -9466,7 +10455,7 @@ mod tests {
         // 4. Unauthenticated mode still works and returns public achievements + bits without done flags
         // and reports only_incomplete=false with an explanatory note when requested without an API key
         let pub_res = client
-            .get_achievement_category(None, "98", true, true, false)
+            .get_achievement_category(None, "98", true, false, true, false)
             .await
             .unwrap();
         assert_eq!(pub_res["account_progress_included"], false);
@@ -9538,7 +10527,7 @@ mod tests {
 
         // 1. Duplicate exact category names ("Dragon Bash") MUST return ambiguity error with both IDs & group names
         let dup_err = client
-            .get_achievement_category(None, "Dragon Bash", false, true, false)
+            .get_achievement_category(None, "Dragon Bash", false, false, true, false)
             .await
             .unwrap_err()
             .to_string();
@@ -9547,7 +10536,7 @@ mod tests {
 
         // 2. Giant category (> MAX_CATEGORY_EXPANDED_BITS) omits bit expansion without fetching /items?ids=...
         let giant = client
-            .get_achievement_category(None, "76", false, true, false)
+            .get_achievement_category(None, "76", false, false, true, false)
             .await
             .unwrap();
         assert!(giant["bits_omitted_reason"].as_str().unwrap().contains("501"));
@@ -9564,11 +10553,11 @@ mod tests {
 
         // 3. Repeated 404 numeric category ID hits upstream only once thanks to 60s negative cache
         let err1 = client
-            .get_achievement_category(None, "999999", false, true, false)
+            .get_achievement_category(None, "999999", false, false, true, false)
             .await
             .unwrap_err();
         let err2 = client
-            .get_achievement_category(None, "999999", false, true, false)
+            .get_achievement_category(None, "999999", false, false, true, false)
             .await
             .unwrap_err();
         assert!(err1.to_string().contains("999999"));
@@ -9877,5 +10866,602 @@ mod tests {
             .unwrap();
         assert!(miss["matches"].as_array().unwrap().is_empty());
         assert!(miss["hint"].as_str().unwrap().contains("numeric skin IDs"));
+    }
+
+    #[test]
+    fn test_is_mastery_insight_distinguishes_commune_points_from_metas() {
+        let single_insight = AchievementDef {
+            id: 3749,
+            name: "Crystal Oasis Insight: Sanctum of Nabkha".into(),
+            requirement: "Locate and commune with the Crystal Oasis Mastery Insight.".into(),
+            tiers: vec![AchievementTier {
+                count: 1,
+                points: 1,
+            }],
+            ..Default::default()
+        };
+        assert!(is_mastery_insight(&single_insight));
+
+        let meta_insights = AchievementDef {
+            id: 3800,
+            name: "Crystal Oasis Mastery Insights".into(),
+            requirement: "Commune with 5 Mastery Insights in Crystal Oasis.".into(),
+            tiers: vec![AchievementTier {
+                count: 5,
+                points: 5,
+            }],
+            bits: vec![
+                AchievementBit {
+                    bit_type: "Text".into(),
+                    id: None,
+                    text: Some("Spot 1".into()),
+                },
+                AchievementBit {
+                    bit_type: "Text".into(),
+                    id: None,
+                    text: Some("Spot 2".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!is_mastery_insight(&meta_insights));
+
+        let regular_mp = AchievementDef {
+            id: 3755,
+            name: "Chef of Amnoon".into(),
+            requirement: "Help the chef prepare a feast.".into(),
+            tiers: vec![AchievementTier {
+                count: 1,
+                points: 5,
+            }],
+            ..Default::default()
+        };
+        assert!(!is_mastery_insight(&regular_mp));
+    }
+
+    #[tokio::test]
+    async fn test_get_achievement_category_only_mastery_points_filter() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-mp-cat",
+                "name": "Test Key",
+                "permissions": ["account", "progression"]
+            })),
+            "/achievements/categories/172" => Ok(serde_json::json!({
+                "id": 172,
+                "name": "Crystal Oasis",
+                "description": "Explore Crystal Oasis.",
+                "order": 1,
+                "achievements": [3701, 3702, 3703]
+            })),
+            "/achievements?ids=3701,3702,3703" => Ok(serde_json::json!([
+                {
+                    "id": 3701,
+                    "name": "Crystal Oasis Insight: Amnoon",
+                    "requirement": "Locate and commune with the Mastery Insight.",
+                    "tiers": [{"count": 1, "points": 1}],
+                    "rewards": [{"type": "Mastery", "id": 301, "region": "Desert"}]
+                },
+                {
+                    "id": 3702,
+                    "name": "Regular AP Achievement",
+                    "requirement": "Defeat 10 forged.",
+                    "tiers": [{"count": 10, "points": 5}],
+                    "rewards": []
+                },
+                {
+                    "id": 3703,
+                    "name": "Completed MP Achievement",
+                    "requirement": "Finish the event.",
+                    "tiers": [{"count": 1, "points": 5}],
+                    "rewards": [{"type": "Mastery", "id": 302, "region": "Desert"}]
+                }
+            ])),
+            "/account/achievements" => Ok(serde_json::json!([
+                {"id": 3703, "current": 1, "max": 1, "done": true}
+            ])),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        // Public mode with only_mastery_points=true returns both MP achievements, excluding 3702
+        let pub_mp = client
+            .get_achievement_category(None, "172", false, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(pub_mp["only_mastery_points"], true);
+        assert_eq!(pub_mp["total_achievements"], 3);
+        assert_eq!(pub_mp["returned_achievements"], 2);
+        let pub_ids: Vec<u64> = pub_mp["achievements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pub_ids, vec![3701, 3703]);
+
+        // Authenticated with only_incomplete=true + only_mastery_points=true returns only 3701
+        let auth_mp = client
+            .get_achievement_category(Some("tok-mp-cat"), "172", true, true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(auth_mp["only_incomplete"], true);
+        assert_eq!(auth_mp["only_mastery_points"], true);
+        assert_eq!(auth_mp["returned_achievements"], 1);
+        assert_eq!(auth_mp["achievements"][0]["id"], 3701);
+        // Category summary still reflects all 3 achievements in the category
+        assert_eq!(auth_mp["summary"]["completed_count"], 1);
+        assert_eq!(auth_mp["summary"]["not_started_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn test_get_mastery_point_sources_filters_sorting_caching_and_degradation() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-mp-src",
+                    "name": "Test Key",
+                    "permissions": ["account", "progression"]
+                })),
+                "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                    {
+                        "id": "GRP-POF",
+                        "name": "Path of Fire",
+                        "order": 1,
+                        "categories": [172, 173]
+                    },
+                    {
+                        "id": "GRP-HOT",
+                        "name": "Heart of Thorns",
+                        "order": 2,
+                        "categories": [120]
+                    }
+                ])),
+                "/achievements/categories" => Ok(serde_json::json!([172, 173, 120])),
+                "/achievements/categories?ids=172,173,120" => Ok(serde_json::json!([
+                    {
+                        "id": 172,
+                        "name": "Crystal Oasis",
+                        "order": 1,
+                        "achievements": [4001, 4002, 4003, 4004, 4005, 4006, 4099]
+                    },
+                    {
+                        "id": 173,
+                        "name": "Desert Highlands",
+                        "order": 2,
+                        "achievements": [4010]
+                    },
+                    {
+                        "id": 120,
+                        "name": "Verdant Brink",
+                        "order": 1,
+                        "achievements": [5001]
+                    }
+                ])),
+                p if p.starts_with("/achievements?ids=") => {
+                    let all_defs = serde_json::json!([
+                        {
+                            "id": 4001,
+                            "name": "Crystal Oasis Insight: Sanctum of Nabkha",
+                            "requirement": "Locate and commune with the Crystal Oasis Mastery Insight.",
+                            "tiers": [{"count": 1, "points": 1}],
+                            "rewards": [{"type": "Mastery", "id": 301, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4002,
+                            "name": "Already Done via Achievements",
+                            "requirement": "Finish the Amnoon race.",
+                            "tiers": [{"count": 1, "points": 3}],
+                            "rewards": [{"type": "Mastery", "id": 302, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4003,
+                            "name": "Nearly Done Collection",
+                            "requirement": "Collect 5 desert relics.",
+                            "type": "ItemSet",
+                            "tiers": [{"count": 5, "points": 5}],
+                            "bits": [
+                                {"type": "Text", "text": "Relic 1"},
+                                {"type": "Text", "text": "Relic 2"},
+                                {"type": "Text", "text": "Relic 3"},
+                                {"type": "Text", "text": "Relic 4"},
+                                {"type": "Text", "text": "Relic 5"}
+                            ],
+                            "rewards": [{"type": "Mastery", "id": 303, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4004,
+                            "name": "Locked Behind Prereq",
+                            "requirement": "Defeat the hidden boss.",
+                            "prerequisites": [4099],
+                            "tiers": [{"count": 1, "points": 5}],
+                            "rewards": [{"type": "Mastery", "id": 304, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4005,
+                            "name": "Unstarted Story Point",
+                            "requirement": "Complete the mission.",
+                            "tiers": [{"count": 1, "points": 5}],
+                            "rewards": [{"type": "Mastery", "id": 305, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4006,
+                            "name": "Earned via Unlocked MP Cross-Check",
+                            "requirement": "Old migrated MP.",
+                            "tiers": [{"count": 1, "points": 1}],
+                            "rewards": [{"type": "Mastery", "id": 306, "region": "Desert"}]
+                        },
+                        {
+                            "id": 4099,
+                            "name": "Prerequisite Achievement",
+                            "requirement": "Do the intro quest.",
+                            "tiers": [{"count": 1, "points": 1}],
+                            "rewards": []
+                        },
+                        {
+                            "id": 4010,
+                            "name": "Desert Highlands Insight: Brightwater Inlet",
+                            "requirement": "Locate and commune with the Desert Highlands Mastery Insight.",
+                            "tiers": [{"count": 1, "points": 1}],
+                            "rewards": [{"type": "Mastery", "id": 310, "region": "Desert"}]
+                        },
+                        {
+                            "id": 5001,
+                            "name": "Verdant Brink Insight: Canopy",
+                            "requirement": "Locate and commune with the Verdant Brink Mastery Insight.",
+                            "tiers": [{"count": 1, "points": 1}],
+                            "rewards": [{"type": "Mastery", "id": 101, "region": "Maguuma"}]
+                        }
+                    ]);
+                    let ids: HashSet<u64> = p
+                        .trim_start_matches("/achievements?ids=")
+                        .split(',')
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    let filtered: Vec<serde_json::Value> = all_defs
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| ids.contains(&d["id"].as_u64().unwrap()))
+                        .cloned()
+                        .collect();
+                    Ok(serde_json::Value::Array(filtered))
+                }
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 4002, "current": 1, "max": 1, "done": true},
+                    {"id": 4003, "current": 4, "max": 5, "done": false, "bits": [0, 1, 2, 3]}
+                ])),
+                "/account/mastery/points" => Ok(serde_json::json!({
+                    "totals": [
+                        {"region": "Desert", "spent": 10, "earned": 25},
+                        {"region": "Maguuma", "spent": 50, "earned": 60}
+                    ],
+                    "unlocked": [302, 306]
+                })),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Authenticated query by expansion alias "Path of Fire", only_incomplete=true
+        let pof = client
+            .get_mastery_point_sources(
+                Some("tok-mp-src"),
+                "Path of Fire",
+                true,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(pof["matched_regions"], serde_json::json!(["Desert"]));
+        assert_eq!(pof["only_incomplete"], true);
+        assert_eq!(pof["account_progress_included"], true);
+        assert_eq!(pof["mastery_point_balances"][0]["region"], "Desert");
+        assert_eq!(pof["mastery_point_balances"][0]["available"], 15);
+
+        // Total 7 Desert MP achievements: 2 earned (4002 via done, 4006 via unlocked MP ID 306), 5 remaining
+        assert_eq!(pof["summary"]["total_sources"], 7);
+        assert_eq!(pof["summary"]["completed_count"], 2);
+        assert_eq!(pof["summary"]["remaining_count"], 5);
+        assert_eq!(pof["summary"]["remaining_insights_count"], 2);
+        assert_eq!(pof["summary"]["in_progress_count"], 1);
+        assert_eq!(pof["summary"]["not_started_count"], 4);
+        assert_eq!(pof["summary"]["returned_count"], 5);
+
+        // Verify actionable sorting:
+        // Insights first (4001 Crystal Oasis, 4010 Desert Highlands),
+        // then in-progress (4003 at 80%),
+        // then unstarted with prereqs met (4005),
+        // then locked behind unmet prereq (4004)
+        let ordered_ids: Vec<u64> = pof["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ordered_ids, vec![4001, 4010, 4003, 4005, 4004]);
+        assert_eq!(pof["sources"][0]["is_insight"], true);
+        assert_eq!(pof["sources"][0]["category"], "Crystal Oasis");
+        assert_eq!(pof["sources"][0]["group"], "Path of Fire");
+        assert_eq!(pof["sources"][2]["progress_pct"], 80.0);
+        assert_eq!(pof["sources"][2]["prerequisites_met"], true);
+        assert!(pof["sources"][2].get("bits").is_none()); // include_bits=false
+        assert_eq!(pof["sources"][4]["prerequisites_met"], false);
+        assert_eq!(
+            pof["sources"][4]["prerequisites"][0]["name"],
+            "Prerequisite Achievement"
+        );
+
+        // 2. source_type="insights" + query="Desert Highlands" + include_bits=true on collection
+        let insights_only = client
+            .get_mastery_point_sources(
+                Some("tok-mp-src"),
+                "Desert",
+                true,
+                Some("insights"),
+                Some("Desert Highlands"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(insights_only["summary"]["returned_count"], 1);
+        assert_eq!(insights_only["sources"][0]["id"], 4010);
+
+        let with_bits = client
+            .get_mastery_point_sources(
+                Some("tok-mp-src"),
+                "Desert",
+                true,
+                Some("achievements"),
+                Some("Nearly Done"),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_bits["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(with_bits["sources"][0]["bits"].as_array().unwrap().len(), 5);
+        assert_eq!(with_bits["sources"][0]["bits"][4]["done"], false);
+
+        // 3. Cache hit check: querying Maguuma (even with force_refresh=true) must NOT rebuild
+        // the static mastery index or re-fetch /achievements?ids=... for indexed IDs
+        let ach_fetches_before = req_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/achievements?ids="))
+            .count();
+        let hot = client
+            .get_mastery_point_sources(
+                Some("tok-mp-src"),
+                "HoT",
+                true,
+                None,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hot["matched_regions"], serde_json::json!(["Maguuma"]));
+        assert_eq!(hot["sources"][0]["id"], 5001);
+        let ach_fetches_after = req_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/achievements?ids="))
+            .count();
+        assert_eq!(
+            ach_fetches_before, ach_fetches_after,
+            "Static mastery index & cached mastery defs should not be refetched on warm cache or force_refresh"
+        );
+
+        // 4. Public mode (no API key) works and returns all sources with explanatory note
+        let public = client
+            .get_mastery_point_sources(None, "Desert", true, None, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(public["account_progress_included"], false);
+        assert_eq!(public["only_incomplete"], false);
+        assert!(
+            public["only_incomplete_note"]
+                .as_str()
+                .unwrap()
+                .contains("progression")
+        );
+        assert_eq!(public["sources"].as_array().unwrap().len(), 7);
+
+        // 5. Validation errors: empty region, unknown region (lists available), invalid source_type
+        assert!(
+            client
+                .get_mastery_point_sources(None, "   ", true, None, None, false, false)
+                .await
+                .is_err()
+        );
+        let unknown_err = client
+            .get_mastery_point_sources(None, "Atlantis", true, None, None, false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("Desert"));
+        assert!(unknown_err.contains("Maguuma"));
+
+        let bad_type = client
+            .get_mastery_point_sources(None, "Desert", true, Some("quests"), None, false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(bad_type.contains("Unsupported source_type"));
+    }
+
+    #[tokio::test]
+    async fn test_get_mastery_point_sources_scope_fallback_points_error_bit_cap_and_tiny_progress() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        // 1. Missing 'progression' scope degrades gracefully to public sources + note
+        let cache1 = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client_no_scope = Gw2Client::with_mock_responder(cache1, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-no-prog",
+                "name": "Account Only",
+                "permissions": ["account"]
+            })),
+            "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                {"id": "G1", "name": "Path of Fire", "order": 1, "categories": [172]}
+            ])),
+            "/achievements/categories" => Ok(serde_json::json!([172])),
+            "/achievements/categories?ids=172" => Ok(serde_json::json!([
+                {"id": 172, "name": "Crystal Oasis", "order": 1, "achievements": [6001]}
+            ])),
+            "/achievements?ids=6001" => Ok(serde_json::json!([
+                {
+                    "id": 6001,
+                    "name": "Crystal Oasis Insight: Amnoon",
+                    "requirement": "Locate and commune with the Mastery Insight.",
+                    "tiers": [{"count": 1, "points": 1}],
+                    "rewards": [{"type": "Mastery", "id": 601, "region": "Desert"}]
+                }
+            ])),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+
+        let degraded = client_no_scope
+            .get_mastery_point_sources(Some("tok-no-prog"), "Desert", true, None, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(degraded["account_progress_included"], false);
+        assert_eq!(degraded["only_incomplete"], false);
+        assert!(
+            degraded["account_progress_note"]
+                .as_str()
+                .unwrap()
+                .contains("progression")
+        );
+        assert_eq!(degraded["sources"].as_array().unwrap().len(), 1);
+
+        // 2. /account/mastery/points fails while /account/achievements succeeds;
+        //    tiny progress (1/5000, rounding to 0.0%) still sorts ahead of unstarted;
+        //    and >MAX_CATEGORY_EXPANDED_BITS omits bit expansion without fetching /items?ids=...
+        let cache2 = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client_partial = Gw2Client::with_mock_responder(cache2, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-partial",
+                    "name": "Progression Key",
+                    "permissions": ["account", "progression"]
+                })),
+                "/achievements/groups?ids=all" => Ok(serde_json::json!([
+                    {"id": "G1", "name": "Path of Fire", "order": 1, "categories": [172]}
+                ])),
+                "/achievements/categories" => Ok(serde_json::json!([172])),
+                "/achievements/categories?ids=172" => Ok(serde_json::json!([
+                    {"id": 172, "name": "Crystal Oasis", "order": 1, "achievements": [6010, 6011]}
+                ])),
+                p if p.starts_with("/achievements?ids=") => {
+                    let huge_bits: Vec<serde_json::Value> = (1..=501)
+                        .map(|i| serde_json::json!({"type": "Item", "id": 90000 + i}))
+                        .collect();
+                    let all_defs = serde_json::json!([
+                        {
+                            "id": 6010,
+                            "name": "Unstarted Giant Collection",
+                            "requirement": "Collect 501 items.",
+                            "type": "ItemSet",
+                            "tiers": [{"count": 501, "points": 5}],
+                            "bits": huge_bits,
+                            "rewards": [{"type": "Mastery", "id": 610, "region": "Desert"}]
+                        },
+                        {
+                            "id": 6011,
+                            "name": "Long Grind Started",
+                            "requirement": "Defeat 5000 foes.",
+                            "tiers": [{"count": 5000, "points": 5}],
+                            "rewards": [{"type": "Mastery", "id": 611, "region": "Desert"}]
+                        }
+                    ]);
+                    let ids: HashSet<u64> = p
+                        .trim_start_matches("/achievements?ids=")
+                        .split(',')
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    let filtered: Vec<serde_json::Value> = all_defs
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| ids.contains(&d["id"].as_u64().unwrap()))
+                        .cloned()
+                        .collect();
+                    Ok(serde_json::Value::Array(filtered))
+                }
+                "/account/achievements" => Ok(serde_json::json!([
+                    {"id": 6011, "current": 1, "max": 5000, "done": false}
+                ])),
+                "/account/mastery/points" => Err(CoreError::ApiError {
+                    status: 503,
+                    message: "upstream unavailable".into(),
+                }),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let partial = client_partial
+            .get_mastery_point_sources(Some("tok-partial"), "Desert", true, None, None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(partial["account_progress_included"], true);
+        assert!(partial.get("mastery_point_balances").is_none());
+        assert!(
+            partial["mastery_points_note"]
+                .as_str()
+                .unwrap()
+                .contains("503")
+        );
+        assert!(
+            partial["bits_omitted_reason"]
+                .as_str()
+                .unwrap()
+                .contains("501")
+        );
+        assert!(
+            !req_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/items?ids=")),
+            "Should not fetch item bits when MAX_CATEGORY_EXPANDED_BITS is exceeded"
+        );
+        // 6011 (1/5000 -> progress_pct 0.0 but is_in_progress=true) MUST sort ahead of unstarted 6010
+        assert_eq!(partial["summary"]["in_progress_count"], 1);
+        assert_eq!(partial["summary"]["not_started_count"], 1);
+        assert_eq!(partial["sources"][0]["id"], 6011);
+        assert_eq!(partial["sources"][1]["id"], 6010);
+        assert!(partial["sources"][1].get("bits").is_none());
     }
 }
