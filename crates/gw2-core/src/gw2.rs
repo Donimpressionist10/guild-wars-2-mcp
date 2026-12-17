@@ -3111,7 +3111,7 @@ impl Gw2Client {
         Ok(out)
     }
 
-    /// Check account unlocks for dyes, minis, mounts, gliders, titles, outfits, or skins.
+    /// Check account unlocks for dyes, minis, mounts, gliders, titles, outfits, novelties, or skins.
     pub async fn check_unlocks(
         &self,
         api_key: &str,
@@ -3135,15 +3135,17 @@ impl Gw2Client {
                     "unlocked": unlocked,
                 }))
             }
-            "dyes" | "minis" | "gliders" | "titles" | "outfits" => {
+            "dyes" | "minis" | "gliders" | "titles" | "outfits" | "novelties" => {
                 let (acct_ep, def_ep) = match cat.as_str() {
                     "dyes" => ("/account/dyes", "/colors?ids=all"),
                     "minis" => ("/account/minis", "/minis?ids=all"),
                     "gliders" => ("/account/gliders", "/gliders?ids=all"),
                     "titles" => ("/account/titles", "/titles?ids=all"),
                     "outfits" => ("/account/outfits", "/outfits?ids=all"),
+                    "novelties" => ("/account/novelties", "/novelties?ids=all"),
                     _ => unreachable!(),
                 };
+                let is_novelties = cat == "novelties";
 
                 let unlocked_ids: Vec<u64> = self
                     .get_account_json(acct_ep, api_key, force_refresh)
@@ -3168,30 +3170,56 @@ impl Gw2Client {
                     let Some(id) = def["id"].as_u64() else { continue };
                     let name = def["name"].as_str().unwrap_or_default();
                     let is_unlocked = unlocked_set.contains(&id);
+                    let slot = if is_novelties {
+                        def["slot"].as_str().filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
 
-                    if let Some(ref q) = needle {
-                        if name.to_lowercase().contains(q) {
-                            matched.push(serde_json::json!({
-                                "id": id,
-                                "name": name,
-                                "unlocked": is_unlocked,
-                            }));
-                        }
-                    } else if is_unlocked {
-                        matched.push(serde_json::json!({
+                    let include = if let Some(ref q) = needle {
+                        name.to_lowercase().contains(q)
+                            || slot.is_some_and(|s| s.eq_ignore_ascii_case(q))
+                    } else {
+                        is_unlocked
+                    };
+
+                    if include {
+                        let mut entry = serde_json::json!({
                             "id": id,
                             "name": name,
-                            "unlocked": true,
-                        }));
+                            "unlocked": is_unlocked,
+                        });
+                        if let Some(slot_str) = slot {
+                            entry["slot"] = serde_json::Value::String(slot_str.to_string());
+                        }
+                        if is_novelties
+                            && let Some(unlock_items) = def["unlock_item"].as_array()
+                        {
+                            let unlock_item_ids: Vec<u64> = unlock_items
+                                .iter()
+                                .filter_map(|v| v.as_u64())
+                                .collect();
+                            if !unlock_item_ids.is_empty() {
+                                entry["unlock_item_ids"] = serde_json::json!(unlock_item_ids);
+                            }
+                        }
+                        matched.push(entry);
                     }
                 }
+                let total_matches = matched.len();
+                let truncated = total_matches > 50;
                 matched.truncate(50);
 
-                Ok(serde_json::json!({
+                let mut payload = serde_json::json!({
                     "category": cat,
                     "total_unlocked": unlocked_set.len(),
                     "matches": matched,
-                }))
+                });
+                if truncated {
+                    payload["truncated"] = serde_json::Value::Bool(true);
+                    payload["total_matches"] = serde_json::json!(total_matches);
+                }
+                Ok(payload)
             }
             "skins" => {
                 let unlocked_ids: Vec<u64> = self
@@ -3343,7 +3371,7 @@ impl Gw2Client {
                 Ok(payload)
             }
             _ => Err(CoreError::Other(format!(
-                "Unsupported unlock category '{category}'. Supported: mounts, dyes, minis, gliders, titles, outfits, skins."
+                "Unsupported unlock category '{category}'. Supported: mounts, dyes, minis, gliders, titles, outfits, novelties, skins."
             ))),
         }
     }
@@ -11463,5 +11491,210 @@ mod tests {
         assert_eq!(partial["sources"][0]["id"], 6011);
         assert_eq!(partial["sources"][1]["id"], 6010);
         assert!(partial["sources"][1].get("bits").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_check_unlocks_novelties_query_slot_caching_and_truncation() {
+        let req_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_clone = req_log.clone();
+
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            log_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-novelties",
+                    "name": "novelties-key",
+                    "permissions": ["account", "unlocks"]
+                })),
+                "/account/novelties" => Ok(serde_json::json!([2, 218, 999])),
+                "/novelties?ids=all" => {
+                    let mut defs = vec![
+                        serde_json::json!({
+                            "id": 2,
+                            "name": "Flute",
+                            "description": "<c=@abilitytype>Musical Instrument.</c> Equip an instrument and play a tune.",
+                            "icon": "https://render.guildwars2.com/file/example.png",
+                            "slot": "Music",
+                            "unlock_item": [43526]
+                        }),
+                        serde_json::json!({
+                            "id": 86,
+                            "name": "Endless Choya Dance Tonic",
+                            "description": "<c=@abilitytype>Tonic.</c> Transform into another shape.",
+                            "icon": "https://render.guildwars2.com/file/example2.png",
+                            "slot": "Tonic",
+                            "unlock_item": [87664]
+                        }),
+                        serde_json::json!({
+                            "id": 218,
+                            "name": "Endless Choya Piñata Tonic",
+                            "description": "<c=@abilitytype>Tonic.</c> Transform into another shape.",
+                            "icon": "https://render.guildwars2.com/file/example3.png",
+                            "slot": "Tonic",
+                            "unlock_item": [85244]
+                        }),
+                        serde_json::json!({
+                            "id": 999,
+                            "name": "Mystery Legacy Toy",
+                            "description": "Edge case novelty without slot or unlock_item.",
+                            "slot": null,
+                            "unlock_item": []
+                        }),
+                    ];
+                    // Add 55 Chair novelties to verify >50 match truncation.
+                    for i in 1000..1055 {
+                        defs.push(serde_json::json!({
+                            "id": i,
+                            "name": format!("Test Seat {i}"),
+                            "slot": "Chair",
+                            "unlock_item": [i + 50000]
+                        }));
+                    }
+                    Ok(serde_json::Value::Array(defs))
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. No query: returns only unlocked novelties with slot and unlock_item_ids
+        let unlocked_only = client
+            .check_unlocks("tok-novelties", "novelties", None, false)
+            .await
+            .unwrap();
+        assert_eq!(unlocked_only["category"], "novelties");
+        assert_eq!(unlocked_only["total_unlocked"], 3);
+        let matches = unlocked_only["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0]["id"], 2);
+        assert_eq!(matches[0]["name"], "Flute");
+        assert_eq!(matches[0]["unlocked"], true);
+        assert_eq!(matches[0]["slot"], "Music");
+        assert_eq!(matches[0]["unlock_item_ids"], serde_json::json!([43526]));
+        assert_eq!(matches[1]["id"], 218);
+        assert_eq!(matches[1]["name"], "Endless Choya Piñata Tonic");
+        assert_eq!(matches[1]["unlocked"], true);
+        assert_eq!(matches[1]["slot"], "Tonic");
+        assert_eq!(matches[1]["unlock_item_ids"], serde_json::json!([85244]));
+        // Edge-case entry omits null slot and empty unlock_item_ids
+        assert_eq!(matches[2]["id"], 999);
+        assert!(matches[2].get("slot").is_none());
+        assert!(matches[2].get("unlock_item_ids").is_none());
+        assert!(unlocked_only.get("truncated").is_none());
+
+        // 2. Query by name substring (returns both locked and unlocked)
+        let by_name = client
+            .check_unlocks("tok-novelties", "Novelties", Some("choya"), false)
+            .await
+            .unwrap();
+        let choya = by_name["matches"].as_array().unwrap();
+        assert_eq!(choya.len(), 2);
+        assert_eq!(choya[0]["id"], 86);
+        assert_eq!(choya[0]["unlocked"], false);
+        assert_eq!(choya[0]["slot"], "Tonic");
+        assert_eq!(choya[0]["unlock_item_ids"], serde_json::json!([87664]));
+        assert_eq!(choya[1]["id"], 218);
+        assert_eq!(choya[1]["unlocked"], true);
+
+        // 3. Query by exact case-insensitive slot ("music" matches "Flute")
+        let by_slot = client
+            .check_unlocks("tok-novelties", "novelties", Some("music"), false)
+            .await
+            .unwrap();
+        let music = by_slot["matches"].as_array().unwrap();
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0]["id"], 2);
+        assert_eq!(music[0]["name"], "Flute");
+
+        // 4. Partial slot substring ("ic") must NOT match "Music" slot (Flute has no "ic" in name)
+        let partial_slot = client
+            .check_unlocks("tok-novelties", "novelties", Some("ic"), false)
+            .await
+            .unwrap();
+        let ic_ids: Vec<u64> = partial_slot["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect();
+        assert!(
+            !ic_ids.contains(&2),
+            "Flute should not match partial slot substring 'ic'"
+        );
+        assert!(ic_ids.contains(&86)); // "Tonic" in name
+        assert!(ic_ids.contains(&218)); // "Tonic" in name
+
+        // 5. Truncation when >50 novelties match a slot query
+        let chairs = client
+            .check_unlocks("tok-novelties", "novelties", Some("chair"), false)
+            .await
+            .unwrap();
+        assert_eq!(chairs["matches"].as_array().unwrap().len(), 50);
+        assert_eq!(chairs["truncated"], true);
+        assert_eq!(chairs["total_matches"], 55);
+
+        // 6. Caching: /account/novelties and /novelties?ids=all were each fetched once so far
+        {
+            let log = req_log.lock().unwrap();
+            assert_eq!(
+                log.iter().filter(|p| p.as_str() == "/account/novelties").count(),
+                1
+            );
+            assert_eq!(
+                log.iter().filter(|p| p.as_str() == "/novelties?ids=all").count(),
+                1
+            );
+        }
+
+        // 7. force_refresh re-fetches /account/novelties but keeps static /novelties?ids=all cached
+        let _ = client
+            .check_unlocks("tok-novelties", "novelties", Some("flute"), true)
+            .await
+            .unwrap();
+        {
+            let log = req_log.lock().unwrap();
+            assert_eq!(
+                log.iter().filter(|p| p.as_str() == "/account/novelties").count(),
+                2
+            );
+            assert_eq!(
+                log.iter().filter(|p| p.as_str() == "/novelties?ids=all").count(),
+                1
+            );
+        }
+
+        // 8. Unsupported category error message advertises novelties
+        let err = client
+            .check_unlocks("tok-novelties", "unknown_cat", None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("novelties"),
+            "Expected error message to list novelties: {err}"
+        );
+
+        // 9. Permission check enforces `unlocks` scope
+        let cache2 = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let client_no_scope = Gw2Client::with_mock_responder(cache2, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-no-unlocks",
+                "name": "no-unlocks",
+                "permissions": ["account"]
+            })),
+            other => Err(CoreError::ApiError {
+                status: 404,
+                message: format!("unexpected path: {other}"),
+            }),
+        })
+        .unwrap();
+        let perm_err = client_no_scope
+            .check_unlocks("tok-no-unlocks", "novelties", None, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(perm_err, CoreError::MissingPermission(ref s) if s == "unlocks"));
     }
 }

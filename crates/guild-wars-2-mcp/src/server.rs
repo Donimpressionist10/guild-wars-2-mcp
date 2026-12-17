@@ -113,9 +113,9 @@ pub struct CharacterInventoryArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckUnlocksArgs {
-    /// Unlock category: "mounts", "dyes", "minis", "gliders", "titles", "outfits", or "skins".
+    /// Unlock category: "mounts", "dyes", "minis", "gliders", "titles", "outfits", "novelties", or "skins".
     pub category: String,
-    /// Optional filter to check specific unlocks: name substring for dyes/minis/gliders/titles/outfits, or for "skins" either comma-separated numeric skin IDs (e.g. "6245,6246") or a name substring resolved via local item_cache.
+    /// Optional filter to check specific unlocks: name substring for dyes/minis/gliders/titles/outfits/novelties (for "novelties", also matches exact slot names: Chair, HeldItem, Miscellaneous, Music, Tonic), or for "skins" either comma-separated numeric skin IDs (e.g. "6245,6246") or a name substring resolved via local item_cache.
     #[serde(default)]
     pub query: Option<String>,
     /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
@@ -608,7 +608,7 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Check account unlocks (mounts, dyes, minis, gliders, titles, outfits, skins), optionally filtered by name (or comma-separated numeric skin IDs / cached item names for skins).")]
+    #[tool(description = "Check account unlocks (mounts, dyes, minis, gliders, titles, outfits, novelties, skins), optionally filtered by name (or slot for novelties, or comma-separated numeric skin IDs / cached item names for skins).")]
     async fn check_unlocks(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1206,5 +1206,48 @@ mod tests {
                 "Public tool {public_tool} should not expose account force_refresh"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_check_unlocks_schema_mentions_novelties() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
+
+        let tools = server.tool_router.list_all();
+        let tool = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "check_unlocks")
+            .expect("check_unlocks tool must exist");
+        let desc = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            desc.contains("novelties"),
+            "check_unlocks description should mention novelties: {desc}"
+        );
+
+        let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(
+            props["category"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("novelties"),
+            "category description should list novelties"
+        );
+        assert!(
+            props["query"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("novelties"),
+            "query description should document novelties filtering"
+        );
+
+        let args: CheckUnlocksArgs = serde_json::from_str(
+            r#"{"category":"novelties","query":"choya","force_refresh":null}"#,
+        )
+        .unwrap();
+        assert_eq!(args.category, "novelties");
+        assert_eq!(args.query.as_deref(), Some("choya"));
+        assert!(!args.force_refresh);
     }
 }
