@@ -1249,5 +1249,13 @@ mod tests {
         assert_eq!(args.category, "novelties");
         assert_eq!(args.query.as_deref(), Some("choya"));
         assert!(!args.force_refresh);
+
+        let args_null_query: CheckUnlocksArgs = serde_json::from_str(
+            r#"{"category":"novelties","query":null,"force_refresh":null}"#,
+        )
+        .unwrap();
+        assert_eq!(args_null_query.category, "novelties");
+        assert!(args_null_query.query.is_none());
+        assert!(!args_null_query.force_refresh);
     }
 }

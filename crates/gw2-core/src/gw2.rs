@@ -3147,23 +3147,11 @@ impl Gw2Client {
                 };
                 let is_novelties = cat == "novelties";
 
-                let unlocked_ids: Vec<u64> = self
-                    .get_account_json(acct_ep, api_key, force_refresh)
-                    .await?;
+                let (unlocked_ids, defs): (Vec<u64>, Vec<serde_json::Value>) = tokio::try_join!(
+                    self.get_account_json(acct_ep, api_key, force_refresh),
+                    self.get_cached_static_json(def_ep, def_ep, STATIC_DEF_TTL_SECS, false),
+                )?;
                 let unlocked_set: HashSet<u64> = unlocked_ids.iter().copied().collect();
-
-                let defs: Vec<serde_json::Value> = if let Some(cached) =
-                    self.cache.get_json::<Vec<serde_json::Value>>("static", def_ep).await?
-                {
-                    cached
-                } else {
-                    let fetched: Vec<serde_json::Value> = self.get_json(def_ep, None).await?;
-                    let _ = self
-                        .cache
-                        .set_json("static", def_ep, &fetched, STATIC_DEF_TTL_SECS)
-                        .await;
-                    fetched
-                };
 
                 let mut matched = Vec::new();
                 for def in defs {
@@ -3206,9 +3194,10 @@ impl Gw2Client {
                         matched.push(entry);
                     }
                 }
+                let match_limit = if is_novelties { 200 } else { 50 };
                 let total_matches = matched.len();
-                let truncated = total_matches > 50;
-                matched.truncate(50);
+                let truncated = total_matches > match_limit;
+                matched.truncate(match_limit);
 
                 let mut payload = serde_json::json!({
                     "category": cat,
@@ -11538,12 +11527,11 @@ mod tests {
                             "id": 999,
                             "name": "Mystery Legacy Toy",
                             "description": "Edge case novelty without slot or unlock_item.",
-                            "slot": null,
-                            "unlock_item": []
+                            "slot": null
                         }),
                     ];
-                    // Add 55 Chair novelties to verify >50 match truncation.
-                    for i in 1000..1055 {
+                    // Add 205 Chair novelties to verify >200 match truncation for novelties.
+                    for i in 1000..1205 {
                         defs.push(serde_json::json!({
                             "id": i,
                             "name": format!("Test Seat {i}"),
@@ -11628,14 +11616,14 @@ mod tests {
         assert!(ic_ids.contains(&86)); // "Tonic" in name
         assert!(ic_ids.contains(&218)); // "Tonic" in name
 
-        // 5. Truncation when >50 novelties match a slot query
+        // 5. Truncation when >200 novelties match a slot query
         let chairs = client
             .check_unlocks("tok-novelties", "novelties", Some("chair"), false)
             .await
             .unwrap();
-        assert_eq!(chairs["matches"].as_array().unwrap().len(), 50);
+        assert_eq!(chairs["matches"].as_array().unwrap().len(), 200);
         assert_eq!(chairs["truncated"], true);
-        assert_eq!(chairs["total_matches"], 55);
+        assert_eq!(chairs["total_matches"], 205);
 
         // 6. Caching: /account/novelties and /novelties?ids=all were each fetched once so far
         {
