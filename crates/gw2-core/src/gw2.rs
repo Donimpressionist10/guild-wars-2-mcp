@@ -17,6 +17,14 @@ const ACCOUNT_CACHE_TTL_SECS: i64 = 150;
 const ACCOUNT_CACHE_NAMESPACE: &str = "account";
 const CURRENCIES_TTL_SECS: i64 = 24 * 3600;
 const TP_PRICE_TTL_SECS: i64 = 180;
+const GEM_EXCHANGE_TTL_SECS: i64 = 120;
+const DEFAULT_GEM_EXCHANGE_COINS_COPPER: u64 = 1_000_000; // 100g
+const DEFAULT_GEM_EXCHANGE_GEMS: u64 = 100;
+const DEFAULT_TP_LISTING_DEPTH: usize = 10;
+const MAX_TP_LISTING_DEPTH: usize = 50;
+const MAX_TP_LISTING_ITEMS: usize = 25;
+const DEFAULT_TP_HISTORY_LIMIT: usize = 30;
+const MAX_TP_HISTORY_LIMIT: usize = 200;
 const RECIPE_TTL_SECS: i64 = 24 * 3600;
 const STATIC_DEF_TTL_SECS: i64 = 24 * 3600;
 const WIZARDS_VAULT_SEASON_TTL_SECS: i64 = 6 * 3600;
@@ -207,6 +215,80 @@ pub struct TpPrice {
     pub whitelisted: bool,
     pub buys: PriceSide,
     pub sells: PriceSide,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GemExchangeQuote {
+    pub coins_per_gem: u64,
+    pub quantity: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TpListingEntry {
+    pub listings: u64,
+    pub unit_price: u64,
+    pub quantity: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TpListing {
+    pub id: u64,
+    #[serde(default)]
+    pub buys: Vec<TpListingEntry>,
+    #[serde(default)]
+    pub sells: Vec<TpListingEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTpListing {
+    id: u64,
+    total_buy_tiers: usize,
+    total_buy_listings: u64,
+    total_buy_quantity: u64,
+    total_sell_tiers: usize,
+    total_sell_listings: u64,
+    total_sell_quantity: u64,
+    buys: Vec<TpListingEntry>,
+    sells: Vec<TpListingEntry>,
+}
+
+impl From<TpListing> for CachedTpListing {
+    fn from(mut listing: TpListing) -> Self {
+        let total_buy_tiers = listing.buys.len();
+        let total_buy_listings = listing
+            .buys
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.listings));
+        let total_buy_quantity = listing
+            .buys
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.quantity));
+
+        let total_sell_tiers = listing.sells.len();
+        let total_sell_listings = listing
+            .sells
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.listings));
+        let total_sell_quantity = listing
+            .sells
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.quantity));
+
+        listing.buys.truncate(MAX_TP_LISTING_DEPTH);
+        listing.sells.truncate(MAX_TP_LISTING_DEPTH);
+
+        Self {
+            id: listing.id,
+            total_buy_tiers,
+            total_buy_listings,
+            total_buy_quantity,
+            total_sell_tiers,
+            total_sell_listings,
+            total_sell_quantity,
+            buys: listing.buys,
+            sells: listing.sells,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -588,6 +670,8 @@ pub struct CommerceTransaction {
     pub price: u64,
     pub quantity: u64,
     pub created: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchased: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2844,14 +2928,49 @@ impl Gw2Client {
         Ok(payload)
     }
 
+    async fn fetch_tp_history_page(
+        &self,
+        base_path: &str,
+        page: u32,
+        page_size: usize,
+        api_key: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<CommerceTransaction>> {
+        let path = format!("{base_path}?page={page}&page_size={page_size}");
+        match self
+            .get_account_json::<Vec<CommerceTransaction>>(&path, api_key, force_refresh)
+            .await
+        {
+            Ok(txs) => Ok(txs),
+            Err(CoreError::ApiError { status, message })
+                if status == StatusCode::BAD_REQUEST.as_u16()
+                    && page > 0
+                    && message.to_ascii_lowercase().contains("page out of range") =>
+            {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn get_trading_post_activity(
         &self,
         api_key: &str,
+        include_history: bool,
+        history_limit: Option<usize>,
+        history_page: Option<u32>,
         force_refresh: bool,
     ) -> Result<serde_json::Value> {
+        let fetch_history = include_history || history_limit.is_some() || history_page.is_some();
+        let limit = history_limit
+            .unwrap_or(DEFAULT_TP_HISTORY_LIMIT)
+            .clamp(1, MAX_TP_HISTORY_LIMIT);
+        let page = history_page.unwrap_or(0);
+
         self.ensure_permissions(api_key, &["tradingpost"], force_refresh)
             .await?;
-        let (buys, sells, delivery) = tokio::try_join!(
+
+        let (buys_res, sells_res, delivery_res, hist_buys_res, hist_sells_res) = tokio::join!(
             self.get_account_json::<Vec<CommerceTransaction>>(
                 "/commerce/transactions/current/buys",
                 api_key,
@@ -2863,30 +2982,89 @@ impl Gw2Client {
                 force_refresh
             ),
             self.get_account_json::<CommerceDelivery>("/commerce/delivery", api_key, force_refresh),
-        )?;
+            async {
+                if fetch_history {
+                    Some(
+                        self.fetch_tp_history_page(
+                            "/commerce/transactions/history/buys",
+                            page,
+                            limit,
+                            api_key,
+                            force_refresh,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+            async {
+                if fetch_history {
+                    Some(
+                        self.fetch_tp_history_page(
+                            "/commerce/transactions/history/sells",
+                            page,
+                            limit,
+                            api_key,
+                            force_refresh,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+
+        let buys = buys_res?;
+        let sells = sells_res?;
+        let delivery = delivery_res?;
+        let history_buys = match hist_buys_res {
+            Some(res) => Some(res?),
+            None => None,
+        };
+        let history_sells = match hist_sells_res {
+            Some(res) => Some(res?),
+            None => None,
+        };
 
         let mut item_ids: Vec<u64> = Vec::new();
-        item_ids.extend(buys.iter().map(|t| t.item_id));
-        item_ids.extend(sells.iter().map(|t| t.item_id));
+        item_ids.extend(buys.iter().take(30).map(|t| t.item_id));
+        item_ids.extend(sells.iter().take(30).map(|t| t.item_id));
         item_ids.extend(delivery.items.iter().map(|i| i.id));
+        if let Some(ref hbuys) = history_buys {
+            item_ids.extend(hbuys.iter().take(limit).map(|t| t.item_id));
+        }
+        if let Some(ref hsells) = history_sells {
+            item_ids.extend(hsells.iter().take(limit).map(|t| t.item_id));
+        }
         let items_map = self.get_items_by_ids(&item_ids).await?;
 
-        let map_tx = |txs: Vec<CommerceTransaction>| -> Vec<serde_json::Value> {
+        let map_tx = |txs: Vec<CommerceTransaction>, cap: usize, include_copper: bool| -> Vec<serde_json::Value> {
             txs.into_iter()
-                .take(30)
+                .take(cap)
                 .map(|t| {
                     let name = items_map
                         .get(&t.item_id)
                         .map(|i| i.name.clone())
                         .unwrap_or_else(|| format!("#{}", t.item_id));
-                    serde_json::json!({
+                    let total_copper = t.price.saturating_mul(t.quantity);
+                    let mut entry = serde_json::json!({
                         "item_id": t.item_id,
                         "name": name,
                         "quantity": t.quantity,
-                        "unit_price": format_coins(t.price as i64),
-                        "total_value": format_coins((t.price * t.quantity) as i64),
+                        "unit_price": format_coins_u64(t.price),
+                        "total_value": format_coins_u64(total_copper),
                         "created": t.created,
-                    })
+                    });
+                    if include_copper {
+                        entry["unit_price_copper"] = serde_json::json!(t.price);
+                        entry["total_value_copper"] = serde_json::json!(total_copper);
+                    }
+                    if let Some(purchased) = t.purchased {
+                        entry["purchased"] = serde_json::json!(purchased);
+                    }
+                    entry
                 })
                 .collect()
         };
@@ -2907,15 +3085,334 @@ impl Gw2Client {
             })
             .collect();
 
-        Ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "delivery_box": {
                 "coins_copper": delivery.coins,
-                "coins_formatted": format_coins(delivery.coins as i64),
+                "coins_formatted": format_coins_u64(delivery.coins),
                 "items": delivery_items,
             },
-            "current_buys": map_tx(buys),
-            "current_sells": map_tx(sells),
-        }))
+            "current_buys": map_tx(buys, 30, false),
+            "current_sells": map_tx(sells, 30, false),
+        });
+
+        if let (Some(hbuys), Some(hsells)) = (history_buys, history_sells) {
+            payload["history_page"] = serde_json::json!(page);
+            payload["history_limit"] = serde_json::json!(limit);
+            payload["history_buys"] = serde_json::json!(map_tx(hbuys, limit, true));
+            payload["history_sells"] = serde_json::json!(map_tx(hsells, limit, true));
+        }
+
+        Ok(payload)
+    }
+
+    async fn fetch_exchange_quote(&self, kind: &str, quantity: u64) -> Result<GemExchangeQuote> {
+        let cache_key = format!("{kind}:{quantity}");
+        match self
+            .cache
+            .get_json::<GemExchangeQuote>("tp_exchange", &cache_key)
+            .await
+        {
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    cache_key = %cache_key,
+                    error = %err,
+                    "Failed to read gem exchange quote from SQLite cache; falling back to live GW2 API"
+                );
+            }
+        }
+
+        let path = format!("/commerce/exchange/{kind}?quantity={quantity}");
+        let quote: GemExchangeQuote = match self.get_json(&path, None).await {
+            Ok(q) => q,
+            Err(CoreError::ApiError { status, message })
+                if kind == "coins" && status == StatusCode::BAD_REQUEST.as_u16() =>
+            {
+                return Err(CoreError::ApiError {
+                    status,
+                    message: format!(
+                        "{message} (Hint: coins_copper must be at least the cost of 1 gem; 10,000 copper = 1g.)"
+                    ),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if let Err(err) = self
+            .cache
+            .set_json("tp_exchange", &cache_key, &quote, GEM_EXCHANGE_TTL_SECS)
+            .await
+        {
+            tracing::warn!(
+                cache_key = %cache_key,
+                error = %err,
+                "Failed to write gem exchange quote to SQLite cache"
+            );
+        }
+        Ok(quote)
+    }
+
+    pub async fn get_gem_exchange(
+        &self,
+        coins_copper: Option<u64>,
+        gems: Option<u64>,
+    ) -> Result<serde_json::Value> {
+        if coins_copper == Some(0) {
+            return Err(CoreError::Other(
+                "coins_copper must be greater than 0 (10000 copper = 1g).".into(),
+            ));
+        }
+        if gems == Some(0) {
+            return Err(CoreError::Other("gems must be greater than 0.".into()));
+        }
+
+        let (req_coins, req_gems) = match (coins_copper, gems) {
+            (None, None) => (
+                Some(DEFAULT_GEM_EXCHANGE_COINS_COPPER),
+                Some(DEFAULT_GEM_EXCHANGE_GEMS),
+            ),
+            other => other,
+        };
+
+        let (coins_res, gems_res) = tokio::join!(
+            async {
+                match req_coins {
+                    Some(amount) => Some(self.fetch_exchange_quote("coins", amount).await),
+                    None => None,
+                }
+            },
+            async {
+                match req_gems {
+                    Some(amount) => Some(self.fetch_exchange_quote("gems", amount).await),
+                    None => None,
+                }
+            },
+        );
+
+        let mut payload = serde_json::Map::new();
+
+        if let (Some(input_coins), Some(res)) = (req_coins, coins_res) {
+            let quote = res?;
+            let cost_100 = quote.coins_per_gem.saturating_mul(100);
+            let cost_400 = quote.coins_per_gem.saturating_mul(400);
+            let cost_800 = quote.coins_per_gem.saturating_mul(800);
+            payload.insert(
+                "coins_to_gems".into(),
+                serde_json::json!({
+                    "input_coins_copper": input_coins,
+                    "input_coins_formatted": format_coins_u64(input_coins),
+                    "gems_received": quote.quantity,
+                    "coins_per_gem_copper": quote.coins_per_gem,
+                    "coins_per_gem_formatted": format_coins_u64(quote.coins_per_gem),
+                    "estimated_cost_100_gems_copper": cost_100,
+                    "estimated_cost_100_gems_formatted": format_coins_u64(cost_100),
+                    "estimated_cost_400_gems_copper": cost_400,
+                    "estimated_cost_400_gems_formatted": format_coins_u64(cost_400),
+                    "estimated_cost_800_gems_copper": cost_800,
+                    "estimated_cost_800_gems_formatted": format_coins_u64(cost_800),
+                }),
+            );
+        }
+
+        if let (Some(input_gems), Some(res)) = (req_gems, gems_res) {
+            let quote = res?;
+            let payout_100 = quote.coins_per_gem.saturating_mul(100);
+            let payout_400 = quote.coins_per_gem.saturating_mul(400);
+            let payout_800 = quote.coins_per_gem.saturating_mul(800);
+            payload.insert(
+                "gems_to_coins".into(),
+                serde_json::json!({
+                    "input_gems": input_gems,
+                    "coins_received_copper": quote.quantity,
+                    "coins_received_formatted": format_coins_u64(quote.quantity),
+                    "coins_per_gem_copper": quote.coins_per_gem,
+                    "coins_per_gem_formatted": format_coins_u64(quote.coins_per_gem),
+                    "estimated_payout_100_gems_copper": payout_100,
+                    "estimated_payout_100_gems_formatted": format_coins_u64(payout_100),
+                    "estimated_payout_400_gems_copper": payout_400,
+                    "estimated_payout_400_gems_formatted": format_coins_u64(payout_400),
+                    "estimated_payout_800_gems_copper": payout_800,
+                    "estimated_payout_800_gems_formatted": format_coins_u64(payout_800),
+                }),
+            );
+        }
+
+        Ok(serde_json::Value::Object(payload))
+    }
+
+    async fn get_tp_listings_map(&self, ids: &[u64]) -> Result<HashMap<u64, CachedTpListing>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let keys: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let cached_map = match self
+            .cache
+            .get_json_many::<CachedTpListing>("tp_listings", &keys)
+            .await
+        {
+            Ok(map) => map,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to read TP listings from SQLite cache; falling back to live GW2 API"
+                );
+                HashMap::new()
+            }
+        };
+
+        let mut listings_map: HashMap<u64, CachedTpListing> = HashMap::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Some(cached) = cached_map.get(&id.to_string()) {
+                listings_map.insert(id, cached.clone());
+            } else {
+                missing.push(id);
+            }
+        }
+
+        for chunk in missing.chunks(50) {
+            let ids_param = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            match self
+                .get_json::<Vec<TpListing>>(&format!("/commerce/listings?ids={ids_param}"), None)
+                .await
+            {
+                Ok(listings) => {
+                    let converted: Vec<CachedTpListing> =
+                        listings.into_iter().map(CachedTpListing::from).collect();
+                    let cache_entries: Vec<(String, &CachedTpListing)> = converted
+                        .iter()
+                        .map(|entry| (entry.id.to_string(), entry))
+                        .collect();
+                    if let Err(err) = self
+                        .cache
+                        .set_json_many("tp_listings", &cache_entries, TP_PRICE_TTL_SECS)
+                        .await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to write TP listings to SQLite cache"
+                        );
+                    }
+                    for entry in converted {
+                        listings_map.insert(entry.id, entry);
+                    }
+                }
+                Err(CoreError::ApiError { status, .. })
+                    if status == StatusCode::NOT_FOUND.as_u16() =>
+                {
+                    // Account-bound / non-tradable items return 404
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(listings_map)
+    }
+
+    pub async fn get_tp_listings(
+        &self,
+        ids: &[u64],
+        depth: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut seen = HashSet::new();
+        let unique: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unique.len() > MAX_TP_LISTING_ITEMS {
+            return Err(CoreError::Other(format!(
+                "Too many items requested ({}); maximum is {MAX_TP_LISTING_ITEMS} per get_tp_listings call.",
+                unique.len()
+            )));
+        }
+
+        let effective_depth = if depth == 0 {
+            DEFAULT_TP_LISTING_DEPTH
+        } else {
+            depth.min(MAX_TP_LISTING_DEPTH)
+        };
+
+        let (items_map, listings_map) = tokio::try_join!(
+            self.get_items_by_ids(&unique),
+            self.get_tp_listings_map(&unique),
+        )?;
+
+        let mut out = Vec::with_capacity(unique.len());
+        for id in unique {
+            let name = items_map
+                .get(&id)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| format!("Item #{id}"));
+
+            if let Some(listing) = listings_map.get(&id) {
+                let buys = format_listing_side(
+                    &listing.buys,
+                    listing.total_buy_tiers,
+                    listing.total_buy_listings,
+                    listing.total_buy_quantity,
+                    effective_depth,
+                );
+                let sells = format_listing_side(
+                    &listing.sells,
+                    listing.total_sell_tiers,
+                    listing.total_sell_listings,
+                    listing.total_sell_quantity,
+                    effective_depth,
+                );
+
+                let mut entry = serde_json::json!({
+                    "item_id": id,
+                    "name": name,
+                    "depth": effective_depth,
+                    "buys": buys,
+                    "sells": sells,
+                });
+
+                let best_buy = listing.buys.first().map(|e| e.unit_price);
+                let best_sell = listing.sells.first().map(|e| e.unit_price);
+                if let Some(buy_price) = best_buy {
+                    entry["highest_buy_copper"] = serde_json::json!(buy_price);
+                    entry["highest_buy"] = serde_json::json!(format_coins_u64(buy_price));
+                }
+                if let Some(sell_price) = best_sell {
+                    entry["lowest_sell_copper"] = serde_json::json!(sell_price);
+                    entry["lowest_sell"] = serde_json::json!(format_coins_u64(sell_price));
+                }
+                if let (Some(buy_price), Some(sell_price)) = (best_buy, best_sell) {
+                    let spread = (sell_price.min(i64::MAX as u64) as i64)
+                        - (buy_price.min(i64::MAX as u64) as i64);
+                    let profit_after_tax = (sell_price as f64 * 0.85).round() as i64
+                        - (buy_price.min(i64::MAX as u64) as i64);
+                    entry["spread_copper"] = serde_json::json!(spread);
+                    entry["spread"] = serde_json::json!(format_coins(spread));
+                    entry["flip_profit_after_15pct_tax_copper"] =
+                        serde_json::json!(profit_after_tax);
+                    entry["flip_profit_after_15pct_tax"] =
+                        serde_json::json!(format_coins(profit_after_tax));
+                }
+
+                out.push(entry);
+            } else {
+                out.push(serde_json::json!({
+                    "item_id": id,
+                    "name": name,
+                    "tradable": false,
+                    "note": "Not listed on the Trading Post (likely account-bound or no active listings).",
+                }));
+            }
+        }
+
+        Ok(out)
     }
 
     async fn get_tp_prices_map(&self, ids: &[u64]) -> Result<HashMap<u64, TpPrice>> {
@@ -6801,6 +7298,43 @@ fn account_cache_key(api_key: &str, path: &str) -> String {
     format!("{}:{path}", short_key_fingerprint(api_key))
 }
 
+fn format_coins_u64(copper: u64) -> String {
+    format_coins(copper.min(i64::MAX as u64) as i64)
+}
+
+fn format_listing_side(
+    entries: &[TpListingEntry],
+    total_tiers: usize,
+    total_listings: u64,
+    total_quantity: u64,
+    depth: usize,
+) -> serde_json::Value {
+    let mut cumulative: u64 = 0;
+    let levels: Vec<serde_json::Value> = entries
+        .iter()
+        .take(depth)
+        .map(|entry| {
+            cumulative = cumulative.saturating_add(entry.quantity);
+            serde_json::json!({
+                "unit_price_copper": entry.unit_price,
+                "unit_price": format_coins_u64(entry.unit_price),
+                "quantity": entry.quantity,
+                "listings": entry.listings,
+                "cumulative_quantity": cumulative,
+            })
+        })
+        .collect();
+    let shown_tiers = levels.len();
+    serde_json::json!({
+        "total_tiers": total_tiers,
+        "total_listings": total_listings,
+        "total_quantity": total_quantity,
+        "shown_tiers": shown_tiers,
+        "truncated": total_tiers > shown_tiers,
+        "levels": levels,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8043,15 +8577,24 @@ mod tests {
         assert_eq!(count_req("/account/wizardsvault/special"), 2);
 
         // 6. Trading Post activity: cache hit + force_refresh on buys, sells, and delivery
-        let tp1 = client.get_trading_post_activity("api-key-a", false).await.unwrap();
+        let tp1 = client
+            .get_trading_post_activity("api-key-a", false, None, None, false)
+            .await
+            .unwrap();
         assert_eq!(tp1["delivery_box"]["coins_copper"], 40_000);
         version.store(9, Ordering::SeqCst);
-        let tp2 = client.get_trading_post_activity("api-key-a", false).await.unwrap();
+        let tp2 = client
+            .get_trading_post_activity("api-key-a", false, None, None, false)
+            .await
+            .unwrap();
         assert_eq!(tp2["delivery_box"]["coins_copper"], 40_000);
         assert_eq!(count_req("/commerce/transactions/current/buys"), 1);
         assert_eq!(count_req("/commerce/transactions/current/sells"), 1);
         assert_eq!(count_req("/commerce/delivery"), 1);
-        let tp3 = client.get_trading_post_activity("api-key-a", true).await.unwrap();
+        let tp3 = client
+            .get_trading_post_activity("api-key-a", false, None, None, true)
+            .await
+            .unwrap();
         assert_eq!(tp3["delivery_box"]["coins_copper"], 45_000);
         assert_eq!(count_req("/commerce/transactions/current/buys"), 2);
         assert_eq!(count_req("/commerce/transactions/current/sells"), 2);
@@ -11684,5 +12227,437 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(perm_err, CoreError::MissingPermission(ref s) if s == "unlocks"));
+    }
+
+    #[tokio::test]
+    async fn test_get_gem_exchange_formatting_and_cache() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits_clone = Arc::clone(&hits);
+
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            hits_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/commerce/exchange/coins?quantity=1000000" => Ok(serde_json::json!({
+                    "coins_per_gem": 4250,
+                    "quantity": 235
+                })),
+                "/commerce/exchange/gems?quantity=100" => Ok(serde_json::json!({
+                    "coins_per_gem": 2900,
+                    "quantity": 290_000
+                })),
+                "/commerce/exchange/coins?quantity=500000" => Ok(serde_json::json!({
+                    "coins_per_gem": 4260,
+                    "quantity": 117
+                })),
+                "/commerce/exchange/gems?quantity=400" => Ok(serde_json::json!({
+                    "coins_per_gem": 2910,
+                    "quantity": 1_164_000
+                })),
+                "/commerce/exchange/coins?quantity=100" => Err(CoreError::ApiError {
+                    status: 400,
+                    message: "ErrUnknown".into(),
+                }),
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        // 1. Default snapshot fetches both directions
+        let both = client.get_gem_exchange(None, None).await.unwrap();
+        assert_eq!(both["coins_to_gems"]["input_coins_copper"], 1_000_000);
+        assert_eq!(both["coins_to_gems"]["input_coins_formatted"], "100g 00s 00c");
+        assert_eq!(both["coins_to_gems"]["gems_received"], 235);
+        assert_eq!(both["coins_to_gems"]["coins_per_gem_copper"], 4250);
+        assert_eq!(both["coins_to_gems"]["coins_per_gem_formatted"], "42s 50c");
+        assert_eq!(both["coins_to_gems"]["estimated_cost_100_gems_formatted"], "42g 50s 00c");
+        assert_eq!(both["coins_to_gems"]["estimated_cost_400_gems_formatted"], "170g 00s 00c");
+        assert_eq!(both["coins_to_gems"]["estimated_cost_800_gems_formatted"], "340g 00s 00c");
+
+        assert_eq!(both["gems_to_coins"]["input_gems"], 100);
+        assert_eq!(both["gems_to_coins"]["coins_received_copper"], 290_000);
+        assert_eq!(both["gems_to_coins"]["coins_received_formatted"], "29g 00s 00c");
+        assert_eq!(both["gems_to_coins"]["coins_per_gem_formatted"], "29s 00c");
+        assert_eq!(both["gems_to_coins"]["estimated_payout_400_gems_formatted"], "116g 00s 00c");
+        assert_eq!(hits.lock().unwrap().len(), 2);
+
+        // 2. Repeated default call hits kv_cache without new API calls
+        let cached_both = client.get_gem_exchange(None, None).await.unwrap();
+        assert_eq!(cached_both, both);
+        assert_eq!(hits.lock().unwrap().len(), 2);
+
+        // 3. Single-direction calls fetch only the requested side
+        let coins_only = client.get_gem_exchange(Some(500_000), None).await.unwrap();
+        assert!(coins_only.get("coins_to_gems").is_some());
+        assert!(coins_only.get("gems_to_coins").is_none());
+        assert_eq!(coins_only["coins_to_gems"]["input_coins_formatted"], "50g 00s 00c");
+        assert_eq!(coins_only["coins_to_gems"]["gems_received"], 117);
+
+        let gems_only = client.get_gem_exchange(None, Some(400)).await.unwrap();
+        assert!(gems_only.get("coins_to_gems").is_none());
+        assert!(gems_only.get("gems_to_coins").is_some());
+        assert_eq!(gems_only["gems_to_coins"]["input_gems"], 400);
+        assert_eq!(gems_only["gems_to_coins"]["coins_received_formatted"], "116g 40s 00c");
+        assert_eq!(hits.lock().unwrap().len(), 4);
+
+        // 4. Explicit both-directions call hits cache for previously fetched quantities
+        let explicit_both = client
+            .get_gem_exchange(Some(500_000), Some(400))
+            .await
+            .unwrap();
+        assert_eq!(explicit_both["coins_to_gems"]["gems_received"], 117);
+        assert_eq!(
+            explicit_both["gems_to_coins"]["coins_received_copper"],
+            1_164_000
+        );
+        assert_eq!(hits.lock().unwrap().len(), 4);
+
+        // 5. Small coins_copper HTTP 400 surfaces helpful unit hint
+        let small_err = client.get_gem_exchange(Some(100), None).await.unwrap_err();
+        assert!(small_err.to_string().contains("10,000 copper = 1g"));
+
+        // 6. Zero amounts rejected cleanly before hitting API
+        assert!(client.get_gem_exchange(Some(0), None).await.is_err());
+        assert!(client.get_gem_exchange(None, Some(0)).await.is_err());
+        assert_eq!(hits.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_get_tp_listings_depth_capping_cache_and_non_tradable() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        cache
+            .put_items(&[
+                mock_item(19721, "Glob of Ectoplasm"),
+                mock_item(99999, "Account Bound Trophy"),
+                mock_item(55555, "Low Volume Curio"),
+            ])
+            .await
+            .unwrap();
+
+        let listings_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&listings_hits);
+
+        // Build 60 buy tiers (descending) and 60 sell tiers (ascending)
+        let raw_buys: Vec<serde_json::Value> = (0..60u64)
+            .map(|i| {
+                serde_json::json!({
+                    "listings": 2,
+                    "unit_price": 3000 - i * 10,
+                    "quantity": 100
+                })
+            })
+            .collect();
+        let raw_sells: Vec<serde_json::Value> = (0..60u64)
+            .map(|i| {
+                serde_json::json!({
+                    "listings": 3,
+                    "unit_price": 4000 + i * 10,
+                    "quantity": 50
+                })
+            })
+            .collect();
+
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            if path == "/commerce/listings?ids=19721,99999" {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!([
+                    {
+                        "id": 19721,
+                        "buys": raw_buys,
+                        "sells": raw_sells
+                    }
+                ]))
+            } else if path == "/commerce/listings?ids=55555" {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!([
+                    {
+                        "id": 55555,
+                        "buys": [],
+                        "sells": [
+                            {"listings": 1, "unit_price": 5000, "quantity": 1}
+                        ]
+                    }
+                ]))
+            } else if path == "/commerce/listings?ids=99999" {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                Err(CoreError::ApiError {
+                    status: 404,
+                    message: "all ids provided are invalid".into(),
+                })
+            } else {
+                Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {path}"),
+                })
+            }
+        })
+        .unwrap();
+
+        // 1. Depth = 3 returns 3 tiers per side, preserving full totals & cumulative qty
+        let res = client.get_tp_listings(&[19721, 99999, 19721], 3).await.unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(listings_hits.load(Ordering::SeqCst), 1);
+
+        let ecto = &res[0];
+        assert_eq!(ecto["item_id"], 19721);
+        assert_eq!(ecto["name"], "Glob of Ectoplasm");
+        assert_eq!(ecto["depth"], 3);
+        assert_eq!(ecto["highest_buy_copper"], 3000);
+        assert_eq!(ecto["highest_buy"], "30s 00c");
+        assert_eq!(ecto["lowest_sell_copper"], 4000);
+        assert_eq!(ecto["lowest_sell"], "40s 00c");
+        assert_eq!(ecto["spread_copper"], 1000);
+        assert_eq!(ecto["spread"], "10s 00c");
+        assert_eq!(ecto["flip_profit_after_15pct_tax_copper"], 400);
+        assert_eq!(ecto["flip_profit_after_15pct_tax"], "4s 00c");
+
+        assert_eq!(ecto["buys"]["total_tiers"], 60);
+        assert_eq!(ecto["buys"]["total_listings"], 120);
+        assert_eq!(ecto["buys"]["total_quantity"], 6000);
+        assert_eq!(ecto["buys"]["shown_tiers"], 3);
+        assert_eq!(ecto["buys"]["truncated"], true);
+        let buy_levels = ecto["buys"]["levels"].as_array().unwrap();
+        assert_eq!(buy_levels.len(), 3);
+        assert_eq!(buy_levels[0]["unit_price_copper"], 3000);
+        assert_eq!(buy_levels[0]["cumulative_quantity"], 100);
+        assert_eq!(buy_levels[2]["unit_price_copper"], 2980);
+        assert_eq!(buy_levels[2]["cumulative_quantity"], 300);
+
+        assert_eq!(ecto["sells"]["total_tiers"], 60);
+        assert_eq!(ecto["sells"]["total_listings"], 180);
+        assert_eq!(ecto["sells"]["total_quantity"], 3000);
+        assert_eq!(ecto["sells"]["shown_tiers"], 3);
+        assert_eq!(ecto["sells"]["levels"][2]["cumulative_quantity"], 150);
+
+        // Non-tradable item returned gracefully
+        assert_eq!(res[1]["item_id"], 99999);
+        assert_eq!(res[1]["tradable"], false);
+
+        // 2. Subsequent call for cached item with larger depth hits cache without API call
+        let wider = client.get_tp_listings(&[19721], 12).await.unwrap();
+        assert_eq!(listings_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(wider[0]["buys"]["shown_tiers"], 12);
+        assert_eq!(wider[0]["sells"]["shown_tiers"], 12);
+
+        // 3. Depth 0 falls back to default (10), depth > 50 clamps to MAX_TP_LISTING_DEPTH (50)
+        let default_depth = client.get_tp_listings(&[19721], 0).await.unwrap();
+        assert_eq!(default_depth[0]["depth"], DEFAULT_TP_LISTING_DEPTH);
+        assert_eq!(default_depth[0]["buys"]["shown_tiers"], DEFAULT_TP_LISTING_DEPTH);
+
+        let clamped = client.get_tp_listings(&[19721], 500).await.unwrap();
+        assert_eq!(clamped[0]["depth"], MAX_TP_LISTING_DEPTH);
+        assert_eq!(clamped[0]["buys"]["shown_tiers"], MAX_TP_LISTING_DEPTH);
+        assert_eq!(clamped[0]["buys"]["truncated"], true);
+
+        // 4. One-sided order book (empty buys, non-empty sells) omits buy & spread fields cleanly
+        let one_sided = client.get_tp_listings(&[55555], 5).await.unwrap();
+        assert_eq!(one_sided.len(), 1);
+        assert_eq!(one_sided[0]["lowest_sell_copper"], 5000);
+        assert!(one_sided[0].get("highest_buy").is_none());
+        assert!(one_sided[0].get("spread").is_none());
+        assert_eq!(one_sided[0]["buys"]["total_tiers"], 0);
+        assert_eq!(one_sided[0]["buys"]["truncated"], false);
+        assert_eq!(listings_hits.load(Ordering::SeqCst), 2);
+
+        // 5. All-404 non-tradable chunk handled cleanly
+        let only_untradable = client.get_tp_listings(&[99999], 5).await.unwrap();
+        assert_eq!(only_untradable.len(), 1);
+        assert_eq!(only_untradable[0]["tradable"], false);
+        assert_eq!(listings_hits.load(Ordering::SeqCst), 3);
+
+        // 6. Too many unique items rejected immediately
+        let too_many: Vec<u64> = (1..=30).collect();
+        assert!(client.get_tp_listings(&too_many, 5).await.is_err());
+        assert_eq!(listings_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_get_trading_post_activity_history_pagination_scope_and_cache() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        cache
+            .put_items(&[
+                mock_item(19721, "Glob of Ectoplasm"),
+                mock_item(19976, "Mystic Coin"),
+            ])
+            .await
+            .unwrap();
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&requests);
+        let sell_price = Arc::new(AtomicUsize::new(15_000));
+        let price_clone = Arc::clone(&sell_price);
+
+        let client = Gw2Client::with_mock_responder(cache, move |path| {
+            reqs_clone.lock().unwrap().push(path.to_string());
+            match path {
+                "/tokeninfo" => Ok(serde_json::json!({
+                    "id": "tok-tp",
+                    "name": "tp-key",
+                    "permissions": ["account", "tradingpost"]
+                })),
+                "/commerce/transactions/current/buys" => Ok(serde_json::json!([
+                    {
+                        "id": 1,
+                        "item_id": 19721,
+                        "price": 3000,
+                        "quantity": 10,
+                        "created": "2026-12-17T10:00:00+00:00"
+                    }
+                ])),
+                "/commerce/transactions/current/sells" => Ok(serde_json::json!([])),
+                "/commerce/delivery" => Ok(serde_json::json!({
+                    "coins": 25_000,
+                    "items": []
+                })),
+                "/commerce/transactions/history/buys?page=0&page_size=2" => Ok(serde_json::json!([
+                    {
+                        "id": 101,
+                        "item_id": 19721,
+                        "price": 2950,
+                        "quantity": 5,
+                        "created": "2026-12-15T08:00:00+00:00",
+                        "purchased": "2026-12-15T08:05:00+00:00"
+                    }
+                ])),
+                "/commerce/transactions/history/sells?page=0&page_size=2" => {
+                    let p = price_clone.load(Ordering::SeqCst) as u64;
+                    Ok(serde_json::json!([
+                        {
+                            "id": 201,
+                            "item_id": 19976,
+                            "price": p,
+                            "quantity": 2,
+                            "created": "2026-12-14T12:00:00+00:00",
+                            "purchased": "2026-12-14T13:00:00+00:00"
+                        }
+                    ]))
+                }
+                "/commerce/transactions/history/buys?page=2&page_size=30" => {
+                    Ok(serde_json::json!([
+                        {
+                            "id": 102,
+                            "item_id": 19721,
+                            "price": 2800,
+                            "quantity": 1,
+                            "created": "2026-12-01T08:00:00+00:00",
+                            "purchased": "2026-12-01T09:00:00+00:00"
+                        }
+                    ]))
+                }
+                "/commerce/transactions/history/sells?page=2&page_size=30" => {
+                    Err(CoreError::ApiError {
+                        status: 400,
+                        message: "page out of range. Use page values 0 - 1.".into(),
+                    })
+                }
+                "/commerce/transactions/history/buys?page=0&page_size=1"
+                | "/commerce/transactions/history/sells?page=0&page_size=1"
+                | "/commerce/transactions/history/buys?page=0&page_size=200"
+                | "/commerce/transactions/history/sells?page=0&page_size=200" => {
+                    Ok(serde_json::json!([]))
+                }
+                other => Err(CoreError::ApiError {
+                    status: 404,
+                    message: format!("unexpected path: {other}"),
+                }),
+            }
+        })
+        .unwrap();
+
+        let count_req = |target: &str| {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == target)
+                .count()
+        };
+
+        // 1. Default call does NOT fetch history and omits history fields
+        let default_res = client
+            .get_trading_post_activity("key-tp", false, None, None, false)
+            .await
+            .unwrap();
+        assert!(default_res.get("history_buys").is_none());
+        assert!(default_res.get("history_sells").is_none());
+        assert!(default_res.get("history_page").is_none());
+        assert_eq!(count_req("/commerce/transactions/history/buys?page=0&page_size=2"), 0);
+
+        // 2. Opt-in history with limit=2, page=0 fetches & caches history with purchased timestamps
+        let hist1 = client
+            .get_trading_post_activity("key-tp", true, Some(2), Some(0), false)
+            .await
+            .unwrap();
+        assert_eq!(hist1["history_page"], 0);
+        assert_eq!(hist1["history_limit"], 2);
+        assert_eq!(hist1["history_buys"][0]["name"], "Glob of Ectoplasm");
+        assert_eq!(hist1["history_buys"][0]["unit_price"], "29s 50c");
+        assert_eq!(hist1["history_buys"][0]["unit_price_copper"], 2950);
+        assert_eq!(hist1["history_buys"][0]["total_value"], "1g 47s 50c");
+        assert_eq!(hist1["history_buys"][0]["total_value_copper"], 14_750);
+        assert_eq!(
+            hist1["history_buys"][0]["purchased"],
+            "2026-12-15T08:05:00+00:00"
+        );
+        assert_eq!(hist1["history_sells"][0]["name"], "Mystic Coin");
+        assert_eq!(hist1["history_sells"][0]["unit_price_copper"], 15_000);
+        assert_eq!(count_req("/commerce/transactions/history/sells?page=0&page_size=2"), 1);
+
+        // 3. Cached hit when force_refresh is false, refreshed when force_refresh is true
+        sell_price.store(18_000, Ordering::SeqCst);
+        let hist2 = client
+            .get_trading_post_activity("key-tp", true, Some(2), Some(0), false)
+            .await
+            .unwrap();
+        assert_eq!(hist2["history_sells"][0]["unit_price_copper"], 15_000);
+        assert_eq!(count_req("/commerce/transactions/history/sells?page=0&page_size=2"), 1);
+
+        let hist3 = client
+            .get_trading_post_activity("key-tp", true, Some(2), Some(0), true)
+            .await
+            .unwrap();
+        assert_eq!(hist3["history_sells"][0]["unit_price_copper"], 18_000);
+        assert_eq!(count_req("/commerce/transactions/history/sells?page=0&page_size=2"), 2);
+
+        // 4. Passing history_page auto-enables history and gracefully handles one-sided page-out-of-range 400
+        let page2 = client
+            .get_trading_post_activity("key-tp", false, None, Some(2), false)
+            .await
+            .unwrap();
+        assert_eq!(page2["history_page"], 2);
+        assert_eq!(page2["history_buys"].as_array().unwrap().len(), 1);
+        assert!(page2["history_sells"].as_array().unwrap().is_empty());
+
+        // 5. Clamping history_limit (0 -> 1, 500 -> 200)
+        let min_lim = client
+            .get_trading_post_activity("key-tp", true, Some(0), None, false)
+            .await
+            .unwrap();
+        assert_eq!(min_lim["history_limit"], 1);
+        let max_lim = client
+            .get_trading_post_activity("key-tp", true, Some(500), None, false)
+            .await
+            .unwrap();
+        assert_eq!(max_lim["history_limit"], MAX_TP_HISTORY_LIMIT);
+
+        // 6. Missing tradingpost scope fails cleanly before calling commerce endpoints
+        let no_scope_cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        let no_scope_client = Gw2Client::with_mock_responder(no_scope_cache, |path| match path {
+            "/tokeninfo" => Ok(serde_json::json!({
+                "id": "tok-no-tp",
+                "name": "limited-key",
+                "permissions": ["account", "wallet"]
+            })),
+            other => panic!("unexpected API call without tradingpost scope: {other}"),
+        })
+        .unwrap();
+        let err = no_scope_client
+            .get_trading_post_activity("key-no-tp", true, None, None, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::MissingPermission(ref p) if p == "tradingpost"));
     }
 }

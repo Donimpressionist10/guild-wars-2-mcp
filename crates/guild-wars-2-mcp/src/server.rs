@@ -10,6 +10,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub const GW2_API_KEY_HEADER: &str = "x-gw2-api-key";
+const MAX_TP_PRICE_ITEMS: usize = 200;
+const MAX_TP_LISTING_ITEMS: usize = 25;
 
 #[derive(Clone)]
 pub struct Gw2McpServer {
@@ -258,14 +260,67 @@ fn default_limit_8() -> usize {
     8
 }
 
+fn default_listing_depth() -> usize {
+    10
+}
+
+fn deserialize_null_listing_depth<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or_else(default_listing_depth))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct TradingPostActivityArgs {
+    /// Include completed buy and sell transaction history from the past 90 days (default: false). Automatically enabled when history_limit or history_page is set.
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub include_history: bool,
+    /// Maximum number of historical buy and sell transactions to return per side (1-200, default: 30).
+    #[serde(default)]
+    pub history_limit: Option<usize>,
+    /// Zero-indexed pagination page for historical transactions (default: 0, most recent transactions first).
+    #[serde(default)]
+    pub history_page: Option<u32>,
+    /// Bypass the local short-TTL account cache and fetch fresh data from the GW2 API (default: false).
+    #[serde(default, deserialize_with = "deserialize_null_bool_default")]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GemExchangeArgs {
+    /// Amount of coins in copper to convert into gems via /v2/commerce/exchange/coins (10,000 copper = 1g; e.g. 1000000 for 100g). Omit both coins_copper and gems to fetch a snapshot of both directions (100g -> gems and 100 gems -> gold).
+    #[serde(default)]
+    pub coins_copper: Option<u64>,
+    /// Number of gems to convert into gold via /v2/commerce/exchange/gems (e.g. 100, 400, 800). Omit both coins_copper and gems to fetch a snapshot of both directions.
+    #[serde(default)]
+    pub gems: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TpPricesArgs {
     /// List of numeric GW2 item IDs (e.g. [19721, 19976]). You can also supply item_names instead.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
     pub item_ids: Vec<u64>,
     /// Optional item names to resolve to IDs automatically before checking Trading Post prices.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
     pub item_names: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct TpListingsArgs {
+    /// List of numeric GW2 item IDs (e.g. [19721, 19976], max 25 unique items per call). You can also supply item_names instead.
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
+    pub item_ids: Vec<u64>,
+    /// Optional item names to resolve to IDs automatically from local SQLite item_cache before checking order-book depth.
+    #[serde(default, deserialize_with = "deserialize_null_vec_default")]
+    pub item_names: Vec<String>,
+    /// Maximum number of buy and sell price levels (tiers) to return per side (1-50, default: 10).
+    #[serde(
+        default = "default_listing_depth",
+        deserialize_with = "deserialize_null_listing_depth"
+    )]
+    pub depth: usize,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -313,6 +368,71 @@ impl Gw2McpServer {
 
     fn tool_err(err: CoreError) -> Result<CallToolResult, McpError> {
         Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]))
+    }
+
+    async fn resolve_tp_item_ids(
+        &self,
+        item_ids: Vec<u64>,
+        item_names: &[String],
+        max_items: usize,
+        tool_name: &str,
+    ) -> Result<(Vec<u64>, Vec<String>), CoreError> {
+        if item_names.len() > max_items {
+            return Err(CoreError::Other(format!(
+                "Too many item_names requested ({}); maximum is {max_items} per {tool_name} call.",
+                item_names.len()
+            )));
+        }
+        if item_ids.len() > max_items {
+            return Err(CoreError::Other(format!(
+                "Too many item_ids requested ({}); maximum is {max_items} per {tool_name} call.",
+                item_ids.len()
+            )));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut resolved = Vec::new();
+        for id in item_ids {
+            if seen.insert(id) {
+                resolved.push(id);
+            }
+        }
+
+        let mut unresolved = Vec::new();
+        for raw_name in item_names {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(id) = trimmed.parse::<u64>() {
+                if seen.insert(id) {
+                    resolved.push(id);
+                }
+                continue;
+            }
+            let found = self.gw2.lookup_items(trimmed, 3).await?;
+            if let Some(first) = found.first() {
+                if seen.insert(first.id) {
+                    resolved.push(first.id);
+                }
+            } else {
+                unresolved.push(trimmed.to_string());
+            }
+        }
+
+        if resolved.len() > max_items {
+            return Err(CoreError::Other(format!(
+                "Too many items requested ({}); maximum is {max_items} per {tool_name} call.",
+                resolved.len()
+            )));
+        }
+        if resolved.is_empty() {
+            return Err(CoreError::NotFound(
+                "No matching items found in local SQLite item_cache. Supply numeric item_ids or run `guild-wars-2-mcp --sync-items=tradable` to populate the local item catalog.".into(),
+            ));
+        }
+
+        Ok((resolved, unresolved))
     }
 }
 
@@ -588,11 +708,11 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get the user's active Trading Post buy orders, sell listings, and delivery box gold/items waiting for pickup.")]
+    #[tool(description = "Get the user's active Trading Post buy orders, sell listings, and delivery box gold/items waiting for pickup. Optionally include 90-day completed buy/sell transaction history via include_history (with optional history_limit and history_page pagination).")]
     async fn get_trading_post_activity(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(args): Parameters<RefreshArgs>,
+        Parameters(args): Parameters<TradingPostActivityArgs>,
     ) -> Result<CallToolResult, McpError> {
         let key = match self.resolve_api_key(&ctx) {
             Ok(k) => k,
@@ -600,7 +720,13 @@ impl Gw2McpServer {
         };
         match self
             .gw2
-            .get_trading_post_activity(&key, args.force_refresh)
+            .get_trading_post_activity(
+                &key,
+                args.include_history,
+                args.history_limit,
+                args.history_page,
+                args.force_refresh,
+            )
             .await
         {
             Ok(data) => Self::ok_json(data),
@@ -711,26 +837,71 @@ impl Gw2McpServer {
         }
     }
 
-    #[tool(description = "Get live Guild Wars 2 Trading Post buy order and sell listing prices for one or more item IDs or cached item names.")]
+    #[tool(description = "Get live Guild Wars 2 Trading Post buy order and sell listing prices for up to 200 item IDs or cached item names.")]
     async fn get_tp_prices(
         &self,
         Parameters(args): Parameters<TpPricesArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let mut ids = args.item_ids;
-        for name in &args.item_names {
-            if let Ok(found) = self.gw2.lookup_items(name, 3).await
-                && let Some(first) = found.first()
-            {
-                ids.push(first.id);
-            }
-        }
-        if ids.is_empty() {
-            return Self::tool_err(CoreError::NotFound(
-                "No matching items found in local SQLite item_cache. Supply numeric item_ids or run `guild-wars-2-mcp --sync-items=tradable` to populate the local item catalog.".into(),
-            ));
-        }
+        let (ids, unresolved) = match self
+            .resolve_tp_item_ids(
+                args.item_ids,
+                &args.item_names,
+                MAX_TP_PRICE_ITEMS,
+                "get_tp_prices",
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => return Self::tool_err(e),
+        };
         match self.gw2.get_tp_prices(&ids).await {
-            Ok(prices) => Self::ok_json(serde_json::json!({ "prices": prices })),
+            Ok(prices) => {
+                let mut payload = serde_json::json!({ "prices": prices });
+                if !unresolved.is_empty() {
+                    payload["unresolved_names"] = serde_json::json!(unresolved);
+                }
+                Self::ok_json(payload)
+            }
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get live Guild Wars 2 Trading Post order-book depth (buy and sell price ladders with quantities, listing counts, and cumulative depth) from /v2/commerce/listings for up to 25 item IDs or cached item names. Works without an API key.")]
+    async fn get_tp_listings(
+        &self,
+        Parameters(args): Parameters<TpListingsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let (ids, unresolved) = match self
+            .resolve_tp_item_ids(
+                args.item_ids,
+                &args.item_names,
+                MAX_TP_LISTING_ITEMS,
+                "get_tp_listings",
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => return Self::tool_err(e),
+        };
+        match self.gw2.get_tp_listings(&ids, args.depth).await {
+            Ok(listings) => {
+                let mut payload = serde_json::json!({ "listings": listings });
+                if !unresolved.is_empty() {
+                    payload["unresolved_names"] = serde_json::json!(unresolved);
+                }
+                Self::ok_json(payload)
+            }
+            Err(e) => Self::tool_err(e),
+        }
+    }
+
+    #[tool(description = "Get live Guild Wars 2 Gem/Gold exchange rates from /v2/commerce/exchange/coins and /v2/commerce/exchange/gems, with formatted gold output and 100/400/800 gem benchmarks. Works without an API key.")]
+    async fn get_gem_exchange(
+        &self,
+        Parameters(args): Parameters<GemExchangeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.gw2.get_gem_exchange(args.coins_copper, args.gems).await {
+            Ok(data) => Self::ok_json(data),
             Err(e) => Self::tool_err(e),
         }
     }
@@ -788,7 +959,7 @@ mod tests {
         let server = Gw2McpServer::new(gw2, None);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 22);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "get_account_summary",
@@ -810,6 +981,8 @@ mod tests {
             "search_achievements",
             "lookup_item",
             "get_tp_prices",
+            "get_tp_listings",
+            "get_gem_exchange",
             "get_crafting_recipes",
         ] {
             assert!(names.contains(&expected), "Missing MCP tool: {expected}");
@@ -963,6 +1136,45 @@ mod tests {
         assert_eq!(wv_props["include_listings"]["type"], "boolean");
         assert_eq!(wv_props["only_available"]["type"], "boolean");
         assert!(wv_props.contains_key("listing_type"));
+
+        // get_trading_post_activity: optional include_history, history_limit, history_page, force_refresh
+        let tp_act_schema = schema_for("get_trading_post_activity");
+        let tp_act_props = tp_act_schema["properties"].as_object().unwrap();
+        assert_eq!(tp_act_props["include_history"]["type"], "boolean");
+        assert!(tp_act_props.contains_key("history_limit"));
+        assert!(tp_act_props.contains_key("history_page"));
+        assert_eq!(tp_act_props["force_refresh"]["type"], "boolean");
+        let tp_act_required = tp_act_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(tp_act_required.is_empty());
+
+        // get_gem_exchange: all args optional
+        let gem_schema = schema_for("get_gem_exchange");
+        let gem_props = gem_schema["properties"].as_object().unwrap();
+        assert!(gem_props.contains_key("coins_copper"));
+        assert!(gem_props.contains_key("gems"));
+        let gem_required = gem_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(gem_required.is_empty());
+
+        // get_tp_listings: optional item_ids, item_names, depth
+        let listings_schema = schema_for("get_tp_listings");
+        let listings_props = listings_schema["properties"].as_object().unwrap();
+        assert_eq!(listings_props["item_ids"]["type"], "array");
+        assert_eq!(listings_props["item_names"]["type"], "array");
+        assert!(listings_props.contains_key("depth"));
+        let listings_required = listings_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(listings_required.is_empty());
     }
 
     #[test]
@@ -1141,6 +1353,58 @@ mod tests {
         assert_eq!(mastery_args.region.as_deref(), Some("Maguuma"));
         assert_eq!(mastery_args.query.as_deref(), Some("gliding"));
         assert!(!mastery_args.force_refresh);
+
+        let tp_act_default: TradingPostActivityArgs = serde_json::from_str("{}").unwrap();
+        assert!(!tp_act_default.include_history);
+        assert!(tp_act_default.history_limit.is_none());
+        assert!(tp_act_default.history_page.is_none());
+        assert!(!tp_act_default.force_refresh);
+
+        let tp_act_nulls: TradingPostActivityArgs = serde_json::from_str(
+            r#"{"include_history":null,"history_limit":null,"history_page":null,"force_refresh":null}"#,
+        )
+        .unwrap();
+        assert!(!tp_act_nulls.include_history);
+        assert!(tp_act_nulls.history_limit.is_none());
+        assert!(tp_act_nulls.history_page.is_none());
+        assert!(!tp_act_nulls.force_refresh);
+
+        let tp_act_hist: TradingPostActivityArgs = serde_json::from_str(
+            r#"{"include_history":true,"history_limit":50,"history_page":1,"force_refresh":true}"#,
+        )
+        .unwrap();
+        assert!(tp_act_hist.include_history);
+        assert_eq!(tp_act_hist.history_limit, Some(50));
+        assert_eq!(tp_act_hist.history_page, Some(1));
+        assert!(tp_act_hist.force_refresh);
+
+        let gem_default: GemExchangeArgs = serde_json::from_str("{}").unwrap();
+        assert!(gem_default.coins_copper.is_none());
+        assert!(gem_default.gems.is_none());
+
+        let gem_nulls: GemExchangeArgs =
+            serde_json::from_str(r#"{"coins_copper":null,"gems":null}"#).unwrap();
+        assert!(gem_nulls.coins_copper.is_none());
+        assert!(gem_nulls.gems.is_none());
+
+        let gem_custom: GemExchangeArgs =
+            serde_json::from_str(r#"{"coins_copper":2000000,"gems":400}"#).unwrap();
+        assert_eq!(gem_custom.coins_copper, Some(2_000_000));
+        assert_eq!(gem_custom.gems, Some(400));
+
+        let listings_default: TpListingsArgs =
+            serde_json::from_str(r#"{"item_ids":[19721]}"#).unwrap();
+        assert_eq!(listings_default.item_ids, vec![19721]);
+        assert!(listings_default.item_names.is_empty());
+        assert_eq!(listings_default.depth, 10);
+
+        let listings_nulls: TpListingsArgs = serde_json::from_str(
+            r#"{"item_ids":null,"item_names":null,"depth":null}"#,
+        )
+        .unwrap();
+        assert!(listings_nulls.item_ids.is_empty());
+        assert!(listings_nulls.item_names.is_empty());
+        assert_eq!(listings_nulls.depth, 10);
     }
 
     #[tokio::test]
@@ -1197,6 +1461,8 @@ mod tests {
             "list_achievement_categories",
             "lookup_item",
             "get_tp_prices",
+            "get_tp_listings",
+            "get_gem_exchange",
             "get_crafting_recipes",
         ] {
             let schema = schema_for(public_tool);
@@ -1257,5 +1523,84 @@ mod tests {
         assert_eq!(args_null_query.category, "novelties");
         assert!(args_null_query.query.is_none());
         assert!(!args_null_query.force_refresh);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tp_item_ids_bounds_numeric_fast_path_and_unresolved() {
+        let cache = CacheStore::connect("sqlite::memory:").await.unwrap();
+        cache
+            .put_items(&[gw2_core::gw2::ItemInfo {
+                id: 19721,
+                name: "Glob of Ectoplasm".into(),
+                description: None,
+                item_type: "CraftingMaterial".into(),
+                rarity: "Exotic".into(),
+                level: 0,
+                vendor_value: 20,
+                chat_link: None,
+                flags: vec![],
+                default_skin: None,
+                details: None,
+            }])
+            .await
+            .unwrap();
+
+        let gw2 = Gw2Client::new(cache).unwrap();
+        let server = Gw2McpServer::new(gw2, None);
+
+        // 1. Mix of item_ids, numeric string in item_names, cached name, and unmatched name
+        let (ids, unresolved) = server
+            .resolve_tp_item_ids(
+                vec![19721],
+                &[
+                    "19976".into(),
+                    "Glob of Ectoplasm".into(),
+                    "NotInCache".into(),
+                    "  ".into(),
+                ],
+                MAX_TP_LISTING_ITEMS,
+                "get_tp_listings",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![19721, 19976]);
+        assert_eq!(unresolved, vec!["NotInCache"]);
+
+        // 2. Too many item_names rejected before lookup
+        let many_names: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+        let err = server
+            .resolve_tp_item_ids(vec![], &many_names, MAX_TP_LISTING_ITEMS, "get_tp_listings")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Too many item_names"));
+
+        // 3. Too many item_ids rejected
+        let many_ids: Vec<u64> = (1..=30).collect();
+        let err = server
+            .resolve_tp_item_ids(many_ids, &[], MAX_TP_LISTING_ITEMS, "get_tp_listings")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Too many item_ids"));
+
+        // 4. Combined unique IDs exceeding max_items rejected
+        let ids_20: Vec<u64> = (1..=20).collect();
+        let names_10: Vec<String> = (21..=30).map(|i| i.to_string()).collect();
+        let err = server
+            .resolve_tp_item_ids(ids_20, &names_10, MAX_TP_LISTING_ITEMS, "get_tp_listings")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Too many items requested"));
+
+        // 5. All-unresolved returns NotFound
+        let err = server
+            .resolve_tp_item_ids(
+                vec![],
+                &["DefinitelyNotCached".into()],
+                MAX_TP_LISTING_ITEMS,
+                "get_tp_listings",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)));
     }
 }
