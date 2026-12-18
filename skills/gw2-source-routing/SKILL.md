@@ -37,13 +37,15 @@ Choose the right data source on the **first turn** for every Guild Wars 2 reques
 | Daily & weekly reset lockouts | `get_daily_weekly_progress` | Covers `worldbosses`, `mapchests`, `dailycrafting`, `dungeons`, `raids` (filter via `categories`). |
 | Mastery tracks, tiers & Mastery Point balances | `get_masteries` | Filter by `region` or `query`. |
 | Remaining Mastery Point sources & Insights per region | `get_mastery_point_sources` | Pass `region` (e.g. `"Desert"` / `"Path of Fire"`, `"Maguuma"`, `"Tyria"`, `"Jade"`, `"Sky"`, `"Wild"`, `"Magic"`). Surfaces uncollected open-world Insights and nearly-completed MP achievements across all categories (`only_incomplete` defaults to `true`; filter with `source_type: "insights"|"achievements"` or `query`). Works without an API key and auto-annotates progress when `progression` scope is present. |
-| Active TP buy orders, sell listings & delivery box | `get_trading_post_activity` | Requires `tradingpost` scope. |
+| Active TP buy orders, sell listings, delivery box & 90-day history | `get_trading_post_activity` | Requires `tradingpost` scope. Set `include_history: true` (plus optional `history_limit` / `history_page`) for completed 90-day buy/sell history. |
 | Account unlocks (mounts, dyes, minis, gliders, titles, outfits, novelties, skins) | `check_unlocks` | Pass `category` and optional `query` (`query` filters dyes/minis/gliders/titles/outfits/novelties by name — plus exact slot `Chair`/`HeldItem`/`Miscellaneous`/`Music`/`Tonic` for `novelties`; for `skins`, accepts comma-separated numeric skin IDs or a name substring via local `item_cache`; `mounts` returns all unlocked mounts). |
 | Browse achievement groups & categories (festivals, collections, dailies) | `list_achievement_categories` | Public (no API key). Filter by `group` (e.g. `"Festivals"`) or `query` (e.g. `"wintersday"`) to discover category IDs. |
 | Full category achievements, collections & AP breakdown | `get_achievement_category` | Pass category ID or name (e.g. `"Wintersday Traditions"`). Surfaces 0-progress achievements, tiers, AP earned/remaining, repeatable caps, prerequisites, rewards, and resolved collection `bits` (supports `only_incomplete: true`, `only_mastery_points: true`, `include_bits`). Auto-annotates account progress when `progression` scope is present. |
 | Achievement completion & progress by name or ID | `search_achievements` | Batch via `queries: [...]` (names of tracked achievements or numeric IDs). Returns tiers, AP, repeatable progress, prerequisites, rewards, and resolved collection `bits` (`include_bits`). |
 | Exact item metadata (rarity, type, stats, flags, chat link) | `lookup_item` | Numeric ID queries `/v2/items` live; name queries use local `item_cache`. |
 | Live Trading Post buy/sell prices | `get_tp_prices` | Batch via `item_ids: [...]` (preferred) or `item_names: [...]` (uses local `item_cache`). |
+| Live Trading Post order-book depth (buy/sell price ladders) | `get_tp_listings` | Public (no API key). Batch up to 25 items via `item_ids` / `item_names` with configurable `depth` (1–50, default 10) and cumulative quantities. |
+| Live Gem ↔ Gold exchange rates | `get_gem_exchange` | Public (no API key). Omit args for both directions (100g → gems & 100 gems → gold + 100/400/800 gem benchmarks), or pass `coins_copper` / `gems`. |
 | **Discipline** crafting recipes & TP ingredient costs | `get_crafting_recipes` | Covers `/v2/recipes` only (Armorsmith, Weaponsmith, Chef, etc.). **Does not include Mystic Forge recipes.** |
 
 ### Route to `search_web`
@@ -79,14 +81,14 @@ For requests that blend **game context** with **account or market state**, dispa
 ## 3. Efficiency & Cache Discipline
 
 1. **Always batch multi-item queries**:
-   - Pass arrays to `search_owned_items(queries=[...])`, `get_wallet(filters=[...])`, `search_achievements(queries=[...])`, and `get_tp_prices(item_ids=[...])` in a single tool call rather than looping one item at a time.
+   - Pass arrays to `search_owned_items(queries=[...])`, `get_wallet(filters=[...])`, `search_achievements(queries=[...])`, `get_tp_prices(item_ids=[...])`, and `get_tp_listings(item_ids=[...])` in a single tool call rather than looping one item at a time.
 2. **Scope `search_owned_items` with `locations`**:
    - When the user asks only about bank or material storage, pass `locations: ["bank", "materials"]` instead of scanning every character's bags.
 3. **Respect the 150s authenticated cache**:
    - Leave `force_refresh` omitted (`false`) by default.
    - Pass `force_refresh: true` **only** when the user explicitly reports a recent in-game change (bought/sold, crafted, looted, swapped gear) or asks for a live refresh.
 4. **Recover cleanly from local `item_cache` misses**:
-   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, `get_crafting_recipes`, and `check_unlocks(category="skins", query=...)` resolve against the local SQLite `item_cache`.
+   - Name-based lookups in `lookup_item`, `get_tp_prices(item_names=...)`, `get_tp_listings(item_names=...)`, `get_crafting_recipes`, and `check_unlocks(category="skins", query=...)` resolve against the local SQLite `item_cache`.
    - If a name lookup returns empty or a not-found error, find the numeric GW2 item ID via `search_web` on `wiki.guildwars2.com` and re-call the MCP tool with the numeric ID (which fetches `/v2/items` live). Optionally note that `--sync-items=tradable` or `--sync-items` populates the local catalog.
 5. **Surface missing API key scopes transparently**:
    - If an MCP tool fails due to a missing permission (e.g., `builds`, `progression`, `tradingpost`, `unlocks`), report the exact missing scope to the user and do not guess the unavailable account data.
